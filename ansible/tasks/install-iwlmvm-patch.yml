@@ -11,7 +11,7 @@
 #   - put it in /lib/modules/<kernel>/updates (the stock module stays in kernel/), with a depmod override,
 #   - notify the handler "Reboot for the Wi-Fi driver": it takes effect at the next boot. Never reloaded live: that would cut
 #     Ansible's Wi-Fi connection.
-# Needs become, kernel headers in /lib/modules/<kernel>/build, and internet on THIS computer (kernel.org, once, cached).
+# Needs become, the kernel's headers (in /lib/modules/<kernel>/build or /usr/src), and internet on THIS computer (kernel.org, once, cached).
 # Undo: tasks tagged iwlmvm_patch_remove in drones_command.yml.
 
 - name: iwlmvm patch | kernel release
@@ -28,8 +28,6 @@
 - name: iwlmvm patch | paths
   ansible.builtin.set_fact:
     iwl_mod: "/lib/modules/{{ iwl_k.stdout }}"
-    # the kernel headers to build against: the 18 Nov builds used each drone's own; set iwlmvm_kernel_headers if they are not here
-    iwl_kdir: "{{ iwlmvm_kernel_headers | default('/lib/modules/' + iwl_k.stdout + '/build') }}"
     iwl_build: "/var/tmp/iwlmvm-patch-{{ iwl_k.stdout }}"
     iwl_cache: "{{ playbook_dir }}/iwlmvm-cache"
     iwl_patch_sha: "{{ lookup('ansible.builtin.file', 'iwlmvm-ibss-mcast-rate.patch') | hash('sha256') }}"
@@ -54,10 +52,18 @@
       failed_when: iwl_stock.stdout == ''
 
     - name: iwlmvm patch | kernel headers of this kernel
-      ansible.builtin.stat:
-        path: "{{ iwl_kdir }}/Makefile"
+      # /lib/modules/<kernel>/build, else the installed headers package (nxt2: build points to a deleted /tmp/kernel).
+      # iwlmvm_kernel_headers, if set, is the only place looked at.
+      ansible.builtin.shell: |
+        K={{ iwl_k.stdout }}
+        for d in {{ iwlmvm_kernel_headers | default("/lib/modules/$K/build /usr/src/linux-headers-$K*/3rdparty/canonical/linux-jammy/kernel-source /usr/src/linux-headers-$K*") }}; do
+          if [ -f "$d/Makefile" ]; then echo "$d"; exit 0; fi
+        done
+        echo "no kernel headers for $K: install them, or set iwlmvm_kernel_headers" >&2; exit 1
+      args:
+        executable: /bin/bash
       register: iwl_headers
-      failed_when: not iwl_headers.stat.exists
+      changed_when: false
 
     - name: iwlmvm patch | build tools
       ansible.builtin.apt:
@@ -126,7 +132,7 @@
         ARGS=$(echo "$CFG" | tr '\n' ' ')
         KC=$(echo "$CFG" | sed -E 's/^(CONFIG_[A-Z0-9_]+)=y$/-D\1=1/; s/^(CONFIG_[A-Z0-9_]+)=m$/-D\1_MODULE=1/' | tr '\n' ' ')
         echo "options: $ARGS"
-        make -C {{ iwl_kdir }} M="$PWD" $ARGS KCFLAGS="$KC" -j"$(nproc)" modules
+        make -C {{ iwl_headers.stdout }} M="$PWD" $ARGS KCFLAGS="$KC" -j"$(nproc)" modules
         test -f mvm/iwlmvm.ko
       args:
         executable: /bin/bash
