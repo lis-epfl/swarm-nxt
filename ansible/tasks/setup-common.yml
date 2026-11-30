@@ -30,6 +30,8 @@
 
 - name: Check kernel, patch if needed
   ansible.builtin.include_tasks: "patch-kernel.yml"
+- name: Patched Wi-Fi driver (ad-hoc broadcasts at mcast-rate), once per kernel
+  ansible.builtin.include_tasks: "install-iwlmvm-patch.yml"
 - name: Add Docker apt repository
   block:
     - name: Remove existing Docker repository definition to prevent conflicts

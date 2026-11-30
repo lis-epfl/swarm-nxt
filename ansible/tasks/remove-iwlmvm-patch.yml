@@ -1,0 +1,18 @@
+# Back to the stock Wi-Fi driver: removes the patched iwlmvm.ko and the depmod override of this kernel; the stock module (never
+# touched) is loaded at the next boot. Notifies "Reboot for the Wi-Fi driver". Run as root.
+- name: iwlmvm patch | remove the patched iwlmvm of this kernel
+  ansible.builtin.shell: |
+    set -eo pipefail
+    K=$(uname -r)
+    rm -f /lib/modules/$K/updates/iwlmvm.ko /lib/modules/$K/updates/iwlmvm.ko.patch /etc/depmod.d/iwlmvm-ibss-mcast-rate.conf
+    depmod -a "$K"
+    echo "modprobe now loads $(modinfo -n iwlmvm)"
+  args:
+    executable: /bin/bash
+  register: iwl_rm
+  changed_when: true
+  notify: Reboot for the Wi-Fi driver
+
+- name: iwlmvm patch | removed
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ iwl_rm.stdout }}; the stock driver loads at the reboot"

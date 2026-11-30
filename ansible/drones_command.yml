@@ -92,8 +92,23 @@
           - numpy==1.24.4
           - scipy
 
+    # ---- the patched Wi-Fi driver (ad-hoc broadcasts at mcast-rate), without drone_setup.yml ----
+    # Only these tasks: ansible-playbook drones_command.yml --tags iwlmvm_patch   (builds on each drone, reboots it)
+    # Undo:             ansible-playbook drones_command.yml --tags iwlmvm_patch_remove   (reboots)
+    - name: Patched Wi-Fi driver
+      ansible.builtin.import_tasks: tasks/install-iwlmvm-patch.yml
+      tags: [never, iwlmvm_patch]
+    - name: Back to the stock Wi-Fi driver
+      ansible.builtin.import_tasks: tasks/remove-iwlmvm-patch.yml
+      tags: [never, iwlmvm_patch_remove]
+
     # - name: Reboot
     #   ansible.builtin.reboot:
+
+  handlers:
+    - name: Reboot for the Wi-Fi driver
+      ansible.builtin.reboot:
+        reboot_timeout: 900
 
   # tasks:
   #   - name: Set max power mode with confirmation
@@ -230,5 +245,11 @@
     #     - name: Run ldconfig
     #       ansible.builtin.command: ldconfig
 
-
-
+- name: Check the Wi-Fi driver after the reboot
+  hosts: drones
+  remote_user: lis
+  become: yes
+  tasks:
+    - name: The patched Wi-Fi driver is loaded
+      ansible.builtin.import_tasks: tasks/check-iwlmvm-patch.yml
+      tags: [never, iwlmvm_patch]

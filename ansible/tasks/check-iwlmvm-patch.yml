@@ -1,0 +1,16 @@
+# After the reboot: the loaded iwlmvm is the patched one (built out of tree: the kernel marks it with taint "O"; the stock
+# module has no "O") and the Wi-Fi driver logged no module error. Run as root.
+- name: iwlmvm patch | the loaded Wi-Fi driver is the patched one
+  ansible.builtin.shell: |
+    t=$(cat /sys/module/iwlmvm/taint 2>/dev/null) || { echo "iwlmvm is not loaded"; exit 1; }
+    case "$t" in *O*) ;; *) echo "the loaded iwlmvm is the stock one (taint '$t'): is /lib/modules/$(uname -r)/updates/iwlmvm.ko there?"; exit 1;; esac
+    if dmesg | grep -iE 'iwlwifi|iwlmvm' | grep -iE 'disagrees about version|unknown symbol|invalid module format'; then exit 1; fi
+    echo "patched iwlmvm loaded on $(uname -r)"
+  args:
+    executable: /bin/bash
+  register: iwl_check
+  changed_when: false
+
+- name: iwlmvm patch | result
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ iwl_check.stdout }}"

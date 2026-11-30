@@ -1,0 +1,60 @@
+--- a/mvm/tx.c
++++ b/mvm/tx.c
+@@ -261,6 +261,37 @@
+ 	return BIT(mvm->mgmt_last_antenna_idx) << RATE_MCS_ANT_POS;
+ }
+ 
++/*
++ * Rate for data frames sent without a station in an IBSS (broadcast and
++ * multicast). Without this, the lowest rate of the band is used (1 Mbit/s
++ * CCK on 2.4 GHz) whatever "iw ... ibss join ... mcast-rate / basic-rates"
++ * say. Use the configured multicast rate, else the lowest basic rate.
++ * Returns a mac80211 rate index into sband, or -1 to keep the old choice.
++ * Same idea as upstream commit 7f11d17f0b08 (Linux 6.4), which uses the
++ * lowest basic rate; restricted here to IBSS data frames.
++ */
++static int iwl_mvm_ibss_mcast_rate_idx(struct ieee80211_tx_info *info,
++				       struct ieee80211_supported_band *sband)
++{
++	struct ieee80211_vif *vif = info->control.vif;
++	int i;
++
++	if (!vif || vif->type != NL80211_IFTYPE_ADHOC)
++		return -1;
++
++	/* mcast_rate holds the rate index + 1, 0 when not set */
++	i = vif->bss_conf.mcast_rate[info->band];
++	if (i > 0 && i <= sband->n_bitrates)
++		return i - 1;
++
++	/* the 2.4 GHz table lists CCK first, then OFDM in rising order */
++	for (i = 0; i < sband->n_bitrates && i < 32; i++)
++		if (vif->bss_conf.basic_rates & BIT(i))
++			return i;
++
++	return -1;
++}
++
+ static u32 iwl_mvm_get_tx_rate(struct iwl_mvm *mvm,
+ 			       struct ieee80211_tx_info *info,
+ 			       struct ieee80211_sta *sta, __le16 fc)
+@@ -284,9 +315,16 @@
+ 	}
+ 
+ 	/* if the rate isn't a well known legacy rate, take the lowest one */
+-	if (rate_idx < 0 || rate_idx >= IWL_RATE_COUNT_LEGACY)
+-		rate_idx = rate_lowest_index(
+-				&mvm->nvm_data->bands[info->band], sta);
++	if (rate_idx < 0 || rate_idx >= IWL_RATE_COUNT_LEGACY) {
++		struct ieee80211_supported_band *sband =
++			&mvm->nvm_data->bands[info->band];
++
++		rate_idx = -1;
++		if (!sta && ieee80211_is_data(fc))
++			rate_idx = iwl_mvm_ibss_mcast_rate_idx(info, sband);
++		if (rate_idx < 0)
++			rate_idx = rate_lowest_index(sband, sta);
++	}
+ 
+ 	/*
+ 	 * For non 2 GHZ band, remap mac80211 rate

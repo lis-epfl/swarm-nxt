@@ -1,0 +1,188 @@
+# The Intel Wi-Fi driver (iwlmvm) sending ad-hoc broadcast/multicast at the network's mcast-rate instead of 1 Mbit/s
+# (files/iwlmvm-ibss-mcast-rate.patch, Linux 5.15 mvm/tx.c; the same idea as upstream 7f11d17f0b08 in Linux 6.4). It only
+# changes data frames without a station in an ad-hoc (IBSS) network joined with mcast-rate (or non-default basic rates).
+# Managed mode (the AmpliFi) is untouched.
+#
+# What these tasks do, once per kernel (they skip when this kernel already has this patch installed and verified):
+#   - build iwlmvm.ko on the drone from upstream linux-5.15.148's iwlwifi + the patch, against the drone's own kernel headers,
+#     with the running kernel's iwlwifi options (/proc/config.gz; the headers' .config lacks them),
+#   - install it ONLY if it matches the stock iwlmvm.ko exactly in vermagic, symbol checksums, dependencies, firmware list and
+#     parameters (the stock iwlwifi.ko stays: it carries a change not in upstream 5.15.148, pci_rescan_bus),
+#   - put it in /lib/modules/<kernel>/updates (the stock module stays in kernel/), with a depmod override,
+#   - notify the handler "Reboot for the Wi-Fi driver": it takes effect at the next boot. Never reloaded live: that would cut
+#     Ansible's Wi-Fi connection.
+# Needs become, kernel headers in /lib/modules/<kernel>/build, and internet on THIS computer (kernel.org, once, cached).
+# Undo: tasks tagged iwlmvm_patch_remove in drones_command.yml.
+
+- name: iwlmvm patch | kernel release
+  ansible.builtin.command: uname -r
+  register: iwl_k
+  changed_when: false
+
+- name: iwlmvm patch | only for Linux 5.15
+  ansible.builtin.assert:
+    that: iwl_k.stdout is match('^5\.15\.')
+    fail_msg: "the patch is for Linux 5.15 (mvm/tx.c); {{ inventory_hostname }} runs {{ iwl_k.stdout }}: not installed"
+    quiet: true
+
+- name: iwlmvm patch | paths
+  ansible.builtin.set_fact:
+    iwl_mod: "/lib/modules/{{ iwl_k.stdout }}"
+    # the kernel headers to build against: the 18 Nov builds used each drone's own; set iwlmvm_kernel_headers if they are not here
+    iwl_kdir: "{{ iwlmvm_kernel_headers | default('/lib/modules/' + iwl_k.stdout + '/build') }}"
+    iwl_build: "/var/tmp/iwlmvm-patch-{{ iwl_k.stdout }}"
+    iwl_cache: "{{ playbook_dir }}/iwlmvm-cache"
+    iwl_patch_sha: "{{ lookup('ansible.builtin.file', 'iwlmvm-ibss-mcast-rate.patch') | hash('sha256') }}"
+
+- name: iwlmvm patch | already installed for this kernel and this patch?
+  ansible.builtin.shell: |
+    M={{ iwl_mod }}/updates/iwlmvm.ko
+    if [ -f "$M" ] && [ "$(cat "$M.patch" 2>/dev/null)" = "{{ iwl_patch_sha }} $(sha256sum < "$M" | cut -c1-64)" ] \
+       && [ "$(modinfo -n iwlmvm 2>/dev/null)" = "$M" ]; then echo yes; else echo no; fi
+  args:
+    executable: /bin/bash
+  register: iwl_done
+  changed_when: false
+
+- name: iwlmvm patch | build, check and install
+  when: iwl_done.stdout == 'no' or (iwlmvm_patch_rebuild | default(false) | bool)
+  block:
+    - name: iwlmvm patch | the stock iwlmvm.ko of this kernel
+      ansible.builtin.shell: find {{ iwl_mod }}/kernel -name 'iwlmvm.ko*' | head -1
+      register: iwl_stock
+      changed_when: false
+      failed_when: iwl_stock.stdout == ''
+
+    - name: iwlmvm patch | kernel headers of this kernel
+      ansible.builtin.stat:
+        path: "{{ iwl_kdir }}/Makefile"
+      register: iwl_headers
+      failed_when: not iwl_headers.stat.exists
+
+    - name: iwlmvm patch | build tools
+      ansible.builtin.apt:
+        name: [build-essential, patch, xz-utils, kmod]
+        state: present
+
+    - name: iwlmvm patch | upstream linux-5.15.148 iwlwifi on this computer (downloaded once, cached)
+      delegate_to: localhost
+      become: false
+      throttle: 1 # not run_once: that would skip the download for every drone when the first one is already done
+      block:
+        - name: iwlmvm patch | cache folder
+          ansible.builtin.file:
+            path: "{{ iwl_cache }}"
+            state: directory
+            mode: "0755"
+        - name: iwlmvm patch | linux-5.15.148.tar.xz from kernel.org (checksum from kernel.org's sha256sums.asc)
+          ansible.builtin.get_url:
+            url: https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.15.148.tar.xz
+            dest: "{{ iwl_cache }}/linux-5.15.148.tar.xz"
+            checksum: "sha256:https://cdn.kernel.org/pub/linux/kernel/v5.x/sha256sums.asc"
+            mode: "0644"
+        - name: iwlmvm patch | only drivers/net/wireless/intel/iwlwifi, as a small archive
+          ansible.builtin.shell: |
+            set -eo pipefail
+            cd {{ iwl_cache }}
+            tar -xJf linux-5.15.148.tar.xz linux-5.15.148/drivers/net/wireless/intel/iwlwifi
+            tar -czf iwlwifi-5.15.148.tar.gz -C linux-5.15.148/drivers/net/wireless/intel iwlwifi
+            rm -rf linux-5.15.148
+          args:
+            executable: /bin/bash
+            creates: "{{ iwl_cache }}/iwlwifi-5.15.148.tar.gz"
+
+    - name: iwlmvm patch | fresh build folder on the drone
+      ansible.builtin.file:
+        path: "{{ iwl_build }}"
+        state: "{{ item }}"
+        mode: "0755"
+      loop: [absent, directory]
+
+    - name: iwlmvm patch | iwlwifi sources to the drone
+      ansible.builtin.unarchive:
+        src: "{{ iwl_cache }}/iwlwifi-5.15.148.tar.gz"
+        dest: "{{ iwl_build }}"
+
+    - name: iwlmvm patch | the patch to the drone
+      ansible.builtin.copy:
+        src: iwlmvm-ibss-mcast-rate.patch
+        dest: "{{ iwl_build }}/iwlmvm-ibss-mcast-rate.patch"
+        mode: "0644"
+
+    - name: iwlmvm patch | patch and build against this drone's headers (a few minutes)
+      ansible.builtin.shell: |
+        set -eo pipefail
+        cd {{ iwl_build }}/iwlwifi
+        patch -p1 --forward --batch < ../iwlmvm-ibss-mcast-rate.patch
+        # out of the kernel tree, the include paths must point here
+        sed -i 's#$(srctree)/$(src)#$(src)#' mvm/Makefile dvm/Makefile
+        # the running kernel's iwlwifi options; the 18 Nov build's list when /proc/config.gz is missing or has none (nxt7: CONFIG_IWLWIFI not set)
+        CFG=""
+        if [ -r /proc/config.gz ]; then CFG=$(zcat /proc/config.gz | grep -E '^CONFIG_IWL(WIFI|DVM|MVM)[A-Z0-9_]*=[ym]$' || true); fi
+        if [ -z "$CFG" ]; then
+          CFG=$(printf '%s\n' CONFIG_IWLWIFI=m CONFIG_IWLMVM=m CONFIG_IWLDVM=m CONFIG_IWLWIFI_OPMODE_MODULAR=y CONFIG_IWLWIFI_DEVICE_TRACING=y CONFIG_IWLWIFI_LEDS=y)
+          echo "no iwlwifi options in /proc/config.gz: using the 18 Nov build's options"
+        fi
+        ARGS=$(echo "$CFG" | tr '\n' ' ')
+        KC=$(echo "$CFG" | sed -E 's/^(CONFIG_[A-Z0-9_]+)=y$/-D\1=1/; s/^(CONFIG_[A-Z0-9_]+)=m$/-D\1_MODULE=1/' | tr '\n' ' ')
+        echo "options: $ARGS"
+        make -C {{ iwl_kdir }} M="$PWD" $ARGS KCFLAGS="$KC" -j"$(nproc)" modules
+        test -f mvm/iwlmvm.ko
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: iwlmvm patch | the build must match the stock iwlmvm.ko (vermagic, dependencies, firmware, parameters, symbol checksums)
+      ansible.builtin.shell: |
+        set -eo pipefail
+        S={{ iwl_stock.stdout }}; B={{ iwl_build }}/iwlwifi/mvm/iwlmvm.ko
+        for f in vermagic depends firmware; do
+          diff <(modinfo -F "$f" "$S" | sort) <(modinfo -F "$f" "$B" | sort) || { echo "MISMATCH: $f"; exit 1; }
+        done
+        diff <(modinfo -p "$S" | sort) <(modinfo -p "$B" | sort) || { echo "MISMATCH: parameters"; exit 1; }
+        diff <(modprobe --dump-modversions "$S" | sort) <(modprobe --dump-modversions "$B" | sort) || { echo "MISMATCH: symbol checksums"; exit 1; }
+        echo "match: $(modprobe --dump-modversions "$B" | wc -l) symbol checksums"
+      args:
+        executable: /bin/bash
+      register: iwl_gate
+      changed_when: false
+
+    - name: iwlmvm patch | updates folder
+      ansible.builtin.file:
+        path: "{{ iwl_mod }}/updates"
+        state: directory
+        mode: "0755"
+
+    - name: iwlmvm patch | install beside the stock driver (the stock module stays in kernel/)
+      ansible.builtin.copy:
+        src: "{{ iwl_build }}/iwlwifi/mvm/iwlmvm.ko"
+        dest: "{{ iwl_mod }}/updates/iwlmvm.ko"
+        remote_src: true
+        mode: "0644"
+
+    - name: iwlmvm patch | modprobe takes iwlmvm from updates/
+      ansible.builtin.copy:
+        content: "# swarm-nxt: patched iwlmvm (ad-hoc mcast-rate), tasks/install-iwlmvm-patch.yml\noverride iwlmvm * updates\n"
+        dest: /etc/depmod.d/iwlmvm-ibss-mcast-rate.conf
+        mode: "0644"
+
+    - name: iwlmvm patch | depmod, check, record
+      ansible.builtin.shell: |
+        set -eo pipefail
+        M={{ iwl_mod }}/updates/iwlmvm.ko
+        depmod -a {{ iwl_k.stdout }}
+        [ "$(modinfo -n iwlmvm)" = "$M" ] || { echo "modprobe would still load $(modinfo -n iwlmvm)"; exit 1; }
+        echo "{{ iwl_patch_sha }} $(sha256sum < "$M" | cut -c1-64)" > "$M.patch"
+      args:
+        executable: /bin/bash
+      changed_when: true
+      notify: Reboot for the Wi-Fi driver
+
+    - name: iwlmvm patch | remove the build folder
+      ansible.builtin.file:
+        path: "{{ iwl_build }}"
+        state: absent
+
+    - name: iwlmvm patch | installed
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: patched iwlmvm installed for {{ iwl_k.stdout }} ({{ iwl_gate.stdout_lines | last }}); loaded at the next boot"

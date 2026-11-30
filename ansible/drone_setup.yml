@@ -22,5 +22,15 @@
           path: /etc/hosts
           regexp: '(127\.0\.1\.1\s+).+'
           replace: \1{{ hostname }}
+  handlers:
+    - name: Reboot for the Wi-Fi driver
+      ansible.builtin.reboot:
+        reboot_timeout: 900
 
-
+- name: Check the Wi-Fi driver after the reboot
+  hosts: local_drone
+  remote_user: lis
+  become: yes
+  tasks:
+    - name: The patched Wi-Fi driver is loaded
+      ansible.builtin.include_tasks: "tasks/check-iwlmvm-patch.yml"

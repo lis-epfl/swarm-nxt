@@ -10,3 +10,4 @@ docs/.obsidian
 *.swm
 *.swl
 __pycache__/
+ansible/iwlmvm-cache/
