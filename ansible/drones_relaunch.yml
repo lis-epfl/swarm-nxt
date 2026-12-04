@@ -177,3 +177,8 @@
     - name: Wait for the onboard VIO
       when: (enable_vio | default(false) | bool) or (vio_nav | default(false) | bool)
       ansible.builtin.include_tasks: "tasks/vio-after-start.yml"
+
+    # The same wait as in drones_preflight.yml: relloc's first keyframe.
+    - name: Wait for relloc
+      when: (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool))
+      ansible.builtin.include_tasks: "tasks/relloc-after-start.yml"

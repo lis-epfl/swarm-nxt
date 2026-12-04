@@ -1,0 +1,107 @@
+# relloc after the stack has been started, with enable_relloc. Included by drones_preflight.yml and by
+# drones_relaunch.yml after tasks/vio-after-start.yml (relloc runs only beside the onboard VIO).
+#
+# relloc is ready to fly once it has processed its first keyframe: its node, the XFeat engines and the
+# image helper process are up, it receives the four cameras and has a VIO pose for the keyframe. It
+# takes keyframes on a timer, so this happens with the drone on the ground too (processed, not sent:
+# sending starts at the take-off latch). It writes every keyframe to its own log,
+# $ROS_LOG_DIR/relloc/relloc_<id>_<time>.jsonl, as an "own_kf" line, and that line is waited for here.
+# relloc needs ~20-25 s from the start of the stack (about 10 s after the VIO is ready): torch, the
+# engines, the helper process and the ray table. A drone that takes off before it gets no relloc on its
+# climb (nxt3, 4 Dec 2026 15:51: first keyframe 5 s after the take-off).
+# A drone that fails the wait is handled as in tasks/vio-after-start.yml: stopped again if it is known
+# to be disarmed, left running and reported otherwise.
+- name: Check relloc after the start
+  block:
+    # exit 3 = relloc will not get there (not started, or its process ended): no need to wait the full time
+    - name: Wait for relloc's first keyframe
+      ansible.builtin.shell: |
+        d={{ drone_base_path }}/logs/latest/relloc
+        if [ -f $d/run.json ] && grep -q -F '"started": false' $d/run.json; then exit 3; fi
+        j=$(ls -t $d/relloc_*.jsonl 2>/dev/null | head -n 1)
+        if [ -n "$j" ] && grep -q -m 1 -F '"ev": "own_kf"' "$j"; then
+          python3 - "$j" <<'EOF'
+        import json, sys
+        ev = {}
+        for line in open(sys.argv[1]):
+            try: e = json.loads(line)
+            except ValueError: continue
+            if e.get('ev') in ('start', 'xfeat', 'own_kf') and e['ev'] not in ev: ev[e['ev']] = e
+            if 'own_kf' in ev: break
+        k, x = ev['own_kf'], ev.get('xfeat', {})
+        dt = k['t'] - ev['start']['t'] if 'start' in ev else float('nan')
+        print(f"relloc ready: keyframe {k['k']} processed {dt:.1f} s after relloc's start "
+              f"({'sent: the take-off latch had fired' if k['sent'] else 'on the ground, not sent'}); "
+              f"XFeat {x.get('engine', '?')}, image helper process {x.get('own_process', '?')} at MPS priority {x.get('process_priority', '?')}")
+        EOF
+          exit 0
+        fi
+        # the node wrote its log and is gone: it ended before its first keyframe
+        if [ -n "$j" ] && ! pgrep -f "relloc/relloc_node[.]py" > /dev/null; then exit 3; fi
+        exit 1
+      args:
+        executable: /bin/bash
+      register: relloc_ready
+      changed_when: false
+      failed_when: relloc_ready.rc != 0
+      retries: 24
+      delay: 5
+      until: relloc_ready.rc in [0, 3]
+
+    - name: Say that relloc is ready
+      ansible.builtin.debug:
+        msg: "{{ relloc_ready.stdout | trim }}"
+  rescue:
+    - name: Read the reason from the launch log, relloc's log and vision_pose_node
+      ansible.builtin.shell: |
+        d={{ drone_base_path }}/logs/latest
+        log="$d/*/launch.log"
+        if [ -f $d/relloc/run.json ]; then
+          python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); print("launch file: relloc", "started" if r.get("started") else "NOT started: " + str(r.get("problem")), "| engines:", ", ".join(r.get("engines") or []) or "none", "| MPS pipe:", r.get("mps_pipe") or "none")' $d/relloc/run.json
+        else
+          echo "no $d/relloc/run.json: the launch file did not render relloc (enable_relloc, and the onboard VIO flags, when the launch file was rendered?)"
+        fi
+        grep -h -F '[relloc] ' $log | grep -v -F '[relloc] census' | cut -c1-300 | tail -n 6
+        c=$(grep -h -F '[relloc] census' $log | tail -n 1)
+        [ -n "$c" ] && echo "last census (every 5 s): $(echo "$c" | cut -c1-500)"
+        grep -h -E 'relloc-[0-9]+\]: process has died' $log | cut -c1-200 | tail -n 2
+        j=$(ls -t $d/relloc/relloc_*.jsonl 2>/dev/null | head -n 1)
+        [ -n "$j" ] && grep -F '"ev": "error"' "$j" | cut -c1-300 | tail -n 3
+        pgrep -f "relloc/relloc_node[.]py" > /dev/null && echo "relloc's process is running" || echo "relloc's process is NOT running"
+        ws={{ drone_ros_path }}/install
+        if [ -f $ws/setup.bash ]; then
+          source /opt/ros/humble/setup.bash
+          source $ws/setup.bash
+          export ROS_DOMAIN_ID={{ drone_num }}
+          st=$(timeout -k 2 10 ros2 topic echo --no-daemon --once /{{ ns }}/vio/status swarmnxt_msgs/msg/VisionPoseStatus 2>/dev/null \
+               | grep -E '^(source|vio_ready|armed):' | tr '\n' ' ')
+          echo "vision_pose_node status: ${st:-none received within 10 s}"
+        fi
+        true
+      args:
+        executable: /bin/bash
+      register: relloc_why
+      changed_when: false
+      failed_when: false
+
+    # "armed: false" in vision_pose_node's status just above; no status, or "armed: true", leaves the stack running
+    - name: Note whether the drone is known to be disarmed
+      ansible.builtin.set_fact:
+        relloc_drone_disarmed: '{{ (relloc_why.stdout | default("")) is search("vision_pose_node status: .*armed: false") }}'
+
+    - name: Stop the stack of this drone
+      when: relloc_drone_disarmed | bool
+      ansible.builtin.systemd:
+        name: ros_packages
+        state: stopped
+        scope: user
+
+    - name: Report the drone as not started
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: relloc did not process a keyframe
+          {{ 'within 2 min of the VIO being ready' if (relloc_ready.rc | default(1)) == 1 else '(it was not started, or its process ended)' }}.
+          {{ 'The stack of this drone was stopped again.' if (relloc_drone_disarmed | bool) else
+             'THE STACK OF THIS DRONE WAS LEFT RUNNING: the drone is armed or its arming state could not be read, so it may be flying. Land it, then run the playbook again with the drone standing still.' }}
+          What the launch log, relloc and vision_pose_node say:
+          {{ relloc_why.stdout | default('', true) | trim | default('(nothing)', true) }}
