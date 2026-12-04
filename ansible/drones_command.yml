@@ -92,6 +92,48 @@
           - numpy==1.24.4
           - scipy
 
+    # ---- relloc's python packages, without drone_setup.yml ----
+    # The same as tasks/setup-common.yml installs for relloc (perception_pkgs relloc-flight): NVIDIA's torch 2.8.0 for JetPack 6
+    # (CUDA 12.6) from the index the ONNX Runtime comes from (the aarch64 torch of PyPI is built for servers, not for the Jetson's
+    # GPU), then kornia, kornia_rs and tqdm from PyPI, numpy kept at 1.24.4. Safe to run again: a no-op once they are there.
+    # Then drones_update.yml checks out relloc-flight and builds relloc's engines. Only these tasks:
+    #   ansible-playbook drones_command.yml --tags relloc_packages
+    - name: relloc system dependency (torch loads libopenblas.so.0)
+      ansible.builtin.apt:
+        name: libopenblas0
+        state: present
+        update_cache: true
+      tags: relloc_packages
+
+    - name: relloc python dependencies (torch for JetPack 6)
+      ansible.builtin.pip:
+        name: torch==2.8.0
+        extra_args: "--index-url https://pypi.jetson-ai-lab.io/jp6/cu126"
+        executable: pip3
+      tags: relloc_packages
+
+    - name: relloc python dependencies (kornia, tqdm)
+      ansible.builtin.pip:
+        name:
+          - numpy==1.24.4
+          - kornia==0.8.2
+          - kornia_rs==0.1.14
+          - tqdm==4.70.0
+        executable: pip3
+      tags: relloc_packages
+
+    - name: Check that relloc's python packages import, with CUDA
+      become: false
+      ansible.builtin.command: python3 -c "import torch, kornia, tqdm, tensorrt; assert torch.cuda.is_available(), 'torch has no CUDA'; print('torch', torch.__version__, 'kornia', kornia.__version__, 'tensorrt', tensorrt.__version__)"
+      register: relloc_import
+      changed_when: false
+      tags: relloc_packages
+
+    - name: Say what relloc will import
+      ansible.builtin.debug:
+        msg: "{{ relloc_import.stdout }}"
+      tags: relloc_packages
+
     # ---- the patched Wi-Fi driver (ad-hoc broadcasts at mcast-rate), without drone_setup.yml ----
     # Only these tasks: ansible-playbook drones_command.yml --tags iwlmvm_patch   (builds on each drone, reboots it)
     # Undo:             ansible-playbook drones_command.yml --tags iwlmvm_patch_remove   (reboots)

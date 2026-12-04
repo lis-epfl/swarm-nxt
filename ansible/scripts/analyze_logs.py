@@ -504,5 +504,12 @@ def main():
     except Exception as e:
         print(f"\n[WARNING] VIO tables skipped ({type(e).__name__}: {e})")
 
+    # 7. RELLOC (drones flown with enable_relloc; prints nothing for the others)
+    try:
+        import analyze_relloc
+        analyze_relloc.print_tables(root_dir)
+    except Exception as e:
+        print(f"\n[WARNING] relloc tables skipped ({type(e).__name__}: {e})")
+
 if __name__ == "__main__":
     main()

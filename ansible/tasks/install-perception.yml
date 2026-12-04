@@ -14,10 +14,11 @@
 # it must NOT be linked into src/ — colcon would try to build it and fail.
 
 - name: Get perception packages
+  # perception_pkgs_version (group_vars/all): relloc-flight = main with relloc/ (the relative localization) added.
   ansible.builtin.git:
     repo: https://github.com/lis-epfl/perception_pkgs
     dest: "{{ base_path }}/repos/perception_pkgs"
-    version: main
+    version: "{{ perception_pkgs_version | default('main') }}"
     force: yes
 
 - name: Link VIO packages into the workspace

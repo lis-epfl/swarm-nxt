@@ -210,14 +210,23 @@ def generate_launch_description():
             # switches, so a drone flies the settings of the estimator it runs, whenever it was
             # calibrated. Of the calibration only its lens terms: the last line of the folder's
             # flight_stiffness.env (OV_NONRADIAL), which deploy_vio.py writes for every
-            # calibration, empty when it has none. Only the estimator's process gets them: they
-            # must never reach a calibration run.
+            # calibration, empty when it has none, and the bearing measurement model (below). Only
+            # the estimator's process gets them: they must never reach a calibration run.
             vio_env = _env_file(os.path.join(vio_settings, "flight_stiffness.env"))
             vio_env.update(_env_file(os.path.join(vio_settings, "campaign.env")))
             vio_env.pop("OV_NONRADIAL", None)
             lens = _env_file(os.path.join(vio_dir, "flight_stiffness.env"))
             if "OV_NONRADIAL" in lens:
                 vio_env["OV_NONRADIAL"] = lens["OV_NONRADIAL"]
+            # The bearing measurement model (OV_KB_BEARING, OV_BEARING_*; perception_pkgs from
+            # 7 Nov 2026) is also the calibration's: it flies only with the fisheye mask that
+            # calibration fitted, which is in the folder's estimator_flight.yaml. The package
+            # switches it on for every drone, deploy_vio.py writes into the folder whether this
+            # calibration flies it, and a folder from before it says nothing: the original model.
+            for k in [k for k in vio_env if k == "OV_KB_BEARING" or k.startswith("OV_BEARING_")]:
+                del vio_env[k]
+            vio_env.update({k: v for k, v in lens.items()
+                            if k == "OV_KB_BEARING" or k.startswith("OV_BEARING_")})
             # vio_affinity (group_vars/all): the estimator's CPUs for this start,
             # "<main threads>:<image decoding>", instead of campaign.env's OV_AFFINITY. A value the
             # estimator cannot read would leave it unpinned altogether, so only CPU lists pass.
@@ -373,6 +382,67 @@ def generate_launch_description():
     except OSError:
         pass
 
+{% if enable_relloc | default(false) | bool %}
+    # ---- relloc: relative localization between drones (enable_relloc in group_vars/all; perception_pkgs relloc-flight,
+    # relloc/README.md) ------------------------------------------------------------------------------------------------------
+    # It starts only with the estimator: it takes the estimator's pose (/vio/poseimu), the cameras and the calibration folder, and
+    # PX4's IMU. Its datagrams to the other drones travel in their own ROS domain (relloc_ros_domain), which needs no bridge; its
+    # outputs are /{{ ns }}/relloc/status and /{{ ns }}/relloc/peer<k>/{transform,transform_4dof,transform_6dof,position}, which the
+    # bag records; its log goes to relloc/ of this start's folder, collected by drones_postflight.yml with the rest
+    # (analyze_relloc.py). run_relloc.sh starts it below the VIO on the GPU (MPS client priority 1; the start script started the
+    # MPS server) and on relloc_cpus at nice relloc_nice. Like the estimator, nothing here may stop the launch: a relloc that cannot
+    # start costs relloc, and the launch log says why ("[relloc]"); relloc/run.json keeps what was asked and what was done.
+    import glob
+    relloc_log = os.path.join(os.environ.get("ROS_LOG_DIR"), "relloc")
+    relloc_sh = "{{ drone_base_path }}/repos/perception_pkgs/relloc/scripts/run_relloc.sh"
+    relloc_run = {
+        "enable_relloc": True,
+        "relloc_6dof": {{ 'True' if (relloc_6dof | default(false) | bool) else 'False' }},
+        "relloc_cpus": "{{ relloc_cpus | default('4-7') }}",
+        "relloc_nice": {{ relloc_nice | default(5) | int }},
+        "relloc_ros_domain": {{ relloc_ros_domain | default(100) | int }},
+        "mps_pipe": os.environ.get("CUDA_MPS_PIPE_DIRECTORY", ""),
+        "engines": sorted(os.path.basename(p) for p in glob.glob(os.path.expanduser("~/relloc_engines/*.engine"))),
+    }
+    relloc_problem = ""
+    if vio_problem:
+        relloc_problem = "the estimator is not started (" + vio_problem + ")"
+    elif not os.path.isfile(relloc_sh):
+        relloc_problem = (relloc_sh + " is missing: perception_pkgs is not on the relloc-flight branch"
+                          " (perception_pkgs_version in group_vars/all): run drones_update.yml")
+    try:
+        os.makedirs(relloc_log, exist_ok=True)
+    except OSError as e:
+        relloc_problem = relloc_problem or ("cannot create " + relloc_log + ": " + str(e))
+    if relloc_problem:
+        vio_actions.append(LogInfo(msg="[relloc] NOT STARTED: " + relloc_problem))
+    else:
+        if not relloc_run["mps_pipe"]:
+            vio_actions.append(LogInfo(msg="[relloc] no CUDA MPS server (drones_preflight.yml renders the start script that starts"
+                                           " it): relloc and the VIO take turns on the GPU"))
+        relloc_run["env"] = {
+            "RELLOC": "1", "RELLOC_ID": "{{ drone_num }}", "RELLOC_FLIGHT_DIR": vio_dir,
+            "RELLOC_POSE_TOPIC": "/vio/poseimu", "RELLOC_TOPIC": "{{ ns }}/relloc", "RELLOC_LOG_DIR": relloc_log,
+            "RELLOC_6DOF": "1" if relloc_run["relloc_6dof"] else "0",
+            "RELLOC_TRANSPORT": "ros2", "RELLOC_ROS_DOMAIN": str(relloc_run["relloc_ros_domain"]),
+            "RELLOC_CPUS": relloc_run["relloc_cpus"], "RELLOC_NICE": str(relloc_run["relloc_nice"]),
+        }
+        vio_actions.append(ExecuteProcess(
+            cmd=["bash", relloc_sh],
+            name="relloc",
+            # as the estimator: without the display of the desktop session that the service inherits
+            prefix="env -u DISPLAY -u XAUTHORITY",
+            additional_env=relloc_run["env"],
+            output="log",
+        ))
+    relloc_run.update({"started": not relloc_problem, "problem": relloc_problem})
+    try:
+        with open(os.path.join(relloc_log, "run.json"), "w") as f:
+            json.dump(relloc_run, f)
+    except OSError:
+        pass
+
+{% endif %}
 {% endif %}
     # The node that gives PX4 its pose: the only writer of /fmu/in/vehicle_visual_odometry. It
     # feeds the mocap. With the onboard VIO flags of group_vars/all it also places the
@@ -635,20 +705,25 @@ def generate_launch_description():
 
     {% if enable_depth | default(false) | bool %}
     # Depth estimation (consumes camera frames, produces /depth/* pointclouds)
-    extra_nodes.append(
-        IncludeLaunchDescription(
-            AnyLaunchDescriptionSource(
-                PathJoinSubstitution([
-                    FindPackageShare('depth_estimation_ros2'),
-                    'launch',
-                    'depth_estimation_omninxt.launch.py'
-                ])
-            ),
-            launch_arguments={
-                'pointcloud_frame_id': '{{ ns }}'
-            }.items()
-        )
+    depth_launch = IncludeLaunchDescription(
+        AnyLaunchDescriptionSource(
+            PathJoinSubstitution([
+                FindPackageShare('depth_estimation_ros2'),
+                'launch',
+                'depth_estimation_omninxt.launch.py'
+            ])
+        ),
+        launch_arguments={
+            'pointcloud_frame_id': '{{ ns }}'
+        }.items()
     )
+{% if enable_relloc | default(false) | bool %}
+    # With relloc the GPU is shared through the CUDA MPS server (scripts/ros_packages_start.sh): depth goes below the VIO, as relloc
+    # does (MPS client priority 1; the VIO keeps 0). The environment is set for what the group starts and put back after it.
+    extra_nodes.append(GroupAction([SetEnvironmentVariable("CUDA_MPS_CLIENT_PRIORITY", "1"), depth_launch]))
+{% else %}
+    extra_nodes.append(depth_launch)
+{% endif %}
     {% else %}
     # No depth → planner uses synthetic env from env_builder
     extra_nodes.append(

@@ -37,8 +37,18 @@ def _stamp(header):
     return header.stamp.sec + header.stamp.nanosec * 1e-9
 
 
+_BAGS = {}
+
+
 def read_bag(drone_dir, ns):
-    """The topics the tables need, as arrays. Times in seconds (epoch)."""
+    """The topics the tables need, as arrays. Times in seconds (epoch). Read once per drone: analyze_relloc.py reads the same."""
+    key = (os.path.realpath(drone_dir), ns)
+    if key not in _BAGS:
+        _BAGS[key] = _read_bag(drone_dir, ns)
+    return _BAGS[key]
+
+
+def _read_bag(drone_dir, ns):
     from mcap.reader import make_reader
     from mcap_ros2.decoder import DecoderFactory
 

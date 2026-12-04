@@ -127,6 +127,32 @@
       - numpy==1.24.4
       - scipy
 
+# relloc (perception_pkgs relloc-flight, relloc/README.md) runs XFeat and LighterGlue in PyTorch with CUDA, kornia and tqdm.
+# torch must be NVIDIA's build for JetPack 6 (CUDA 12.6), from the index the ONNX Runtime below comes from: the aarch64 torch of
+# PyPI is built for servers, not for the Jetson's GPU. The same versions as the Orin relloc was measured on (torch 2.8.0, kornia
+# 0.8.2 with kornia_rs 0.1.14, tqdm 4.70.0). torch alone from that index (the --index-url is exclusive, so no other torch can win),
+# then the others from PyPI; numpy stays pinned (see above). drones_command.yml --tags relloc_packages installs the same on a drone
+# set up before this. TensorRT, which relloc's engines run on, comes with nvidia-jetpack.
+- name: relloc system dependency (torch loads libopenblas.so.0)
+  ansible.builtin.apt:
+    name: libopenblas0
+    state: present
+
+- name: relloc python dependencies (torch for JetPack 6)
+  ansible.builtin.pip:
+    name: torch==2.8.0
+    extra_args: "--index-url https://pypi.jetson-ai-lab.io/jp6/cu126"
+    executable: pip3
+
+- name: relloc python dependencies (kornia, tqdm)
+  ansible.builtin.pip:
+    name:
+      - numpy==1.24.4
+      - kornia==0.8.2
+      - kornia_rs==0.1.14
+      - tqdm==4.70.0
+    executable: pip3
+
 - name: Install ONNX Runtime (C++ Dev Files)
   become: true
   block:

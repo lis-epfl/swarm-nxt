@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""relloc tables of the post-flight analysis: the relative localization between drones (perception_pkgs branch relloc-flight,
+relloc/README.md).
+
+For every drone of a consolidated log folder that ran relloc: how its sender and receiver kept up, how the keyframes of each other drone
+arrived, when and how long each drone held a lock on each other one, and how far off it placed them against the mocap. Called by
+analyze_logs.py; also runs alone:
+
+    python3 analyze_relloc.py --log-dir ~/data/consolidated_logs/latest
+
+It reads, per drone:
+  relloc/run.json                  written by the launch file: whether relloc was asked for, whether it started, why not
+  relloc/relloc_<id>_<time>.jsonl  relloc's own log, written while it runs: every keyframe it made (sent or not, with where its time went),
+                                   every keyframe header it heard from another drone (that drone's VIO pose), every solve, lock, withdrawal
+                                   and change of its output, its counters every 5 s, and a last line at a clean stop
+  bag/*.mcap                       the mocap and PX4's land detector (analyze_vio.read_bag, read once for both tables)
+  vio/run.json                     the lever arm of the calibration's mount.json (the IMU's position from the rigid body's origin)
+Nothing is printed when no drone ran relloc. Numbers are over the flight (PX4's land detector, takeoff to landing); a recording without
+a flight gives them over the whole recording.
+
+Accuracy: relloc's output for drone B on drone A maps B's VIO world into A's. The truth of where B is in A's VIO world at an instant is
+B's position from the mocap, carried into A's VIO world through A's own VIO pose at that instant: no fit over the flight, so neither
+drone's VIO drift counts against relloc. The mocap gives the rigid body; the VIO the IMU. The lever arm comes from mount.json; the
+rotation between rigid body and IMU, which mount.json does not hold, is solved per drone on the flight (the VIO's attitude against the
+mocap's, after a position fit). Graded: every keyframe header of B that A heard while A held a lock on B, with the output A held then.
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import analyze_vio as V  # noqa: E402  (reading the bag, the rigid fit, the table layout)
+
+WRONG_CM = 20.0          # a lock or an output further off than this is wrong (relloc2's threshold throughout)
+NEAR_S = 0.12            # A's own keyframe used for a header must be this close to the header's arrival
+
+
+# ---------------------------------------------------------------- reading
+def read_events(drone_dir):
+    """relloc's log(s) of this start, in time order ([] when there is none). A restart of relloc within one start writes a second file."""
+    ev = []
+    for path in sorted(glob.glob(os.path.join(drone_dir, "relloc", "relloc_*.jsonl"))):
+        with open(path, errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:          # a last line cut by a crash or a power loss
+                    continue
+                e["_file"] = os.path.basename(path)
+                ev.append(e)
+    return ev
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def euler_R(roll, pitch, yaw):
+    cr, sr, cp, sp, cy, sy = np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch), np.cos(yaw), np.sin(yaw)
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def Rz(deg):
+    c, s = np.cos(np.radians(deg)), np.sin(np.radians(deg))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def project_rotation(M):
+    U, _, Vt = np.linalg.svd(M)
+    return U @ np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt))]) @ Vt
+
+
+def angle_deg(R):
+    return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0))))
+
+
+def trio(v, fmt="%.0f"):
+    """'a/b/c' of a list of numbers, '-' for a missing one (analyze_vio._trio takes no missing value)."""
+    if v is None or all(x is None for x in v):
+        return "-"
+    return "/".join(V._f(None if x is None else float(x), fmt) for x in v)
+
+
+def pct(v, q):
+    v = [x for x in v if x is not None and np.isfinite(x)]
+    return float(np.percentile(v, q)) if v else None
+
+
+# ---------------------------------------------------------------- the mocap side of one drone
+class Truth:
+    """One drone's mocap (rigid body) and VIO (IMU) tied together: the rotation between rigid body and IMU solved on the flight, then
+    at any instant the drone's VIO world in the room (rotation W, offset t) and its IMU's position in the room."""
+
+    def __init__(self, mocap, lever, own_kf, window):
+        self.ok = False; self.why = ""
+        self.mc = mocap; self.L = np.asarray(lever if lever is not None else [0.0, 0.0, 0.0], float)
+        if len(mocap) < 50:
+            self.why = "no mocap in the bag"; return
+        k = [e for e in own_kf if e.get("pose") is not None and (window is None or window[0] <= e["t_kf"] <= window[1])
+             and mocap[0, 0] <= e["t_kf"] <= mocap[-1, 0]]
+        if len(k) < 20:
+            self.why = "fewer than 20 of relloc's keyframes with mocap in flight"; return
+        t = np.array([e["t_kf"] for e in k])
+        Rv = np.array([euler_R(*e["pose"][0:3]) for e in k]); pv = np.array([e["pose"][3:6] for e in k], float)
+        Rm = self.R_rb(t); pm = V.interp(t, mocap[:, 0], mocap[:, 1:4])
+        # the rigid body's origin in the VIO world, and a rigid fit of it onto the mocap: the VIO world in the room, near enough to
+        # solve the rotation between rigid body and IMU from the attitudes
+        po = pv - np.einsum("nij,j->ni", Rv, self.L)
+        W0, _, _ = V.rigid_fit(po, pm)
+        # R_imu_in_room = R_rb C = W R_vio  ->  C = R_rb^T W R_vio, averaged over the flight
+        self.C = project_rotation(np.einsum("nji,jk,nkl->il", Rm, W0, Rv) / len(t))
+        self.ok = True
+
+    def R_rb(self, t):
+        q = self.mc[:, 4:8]; t = np.atleast_1d(np.asarray(t, float))
+        i = np.clip(np.searchsorted(self.mc[:, 0], t), 1, len(self.mc) - 1)
+        t0, t1 = self.mc[i - 1, 0], self.mc[i, 0]; a = np.clip((t - t0) / np.maximum(t1 - t0, 1e-9), 0.0, 1.0)
+        q0, q1 = q[i - 1].copy(), q[i].copy(); flip = np.sum(q0 * q1, axis=1) < 0; q1[flip] *= -1
+        qa = (1 - a)[:, None] * q0 + a[:, None] * q1            # normalized lerp: the samples are 4-17 ms apart
+        return np.array([V.quat_to_R(x) for x in qa])
+
+    def covered(self, t):
+        return self.mc[0, 0] <= t <= self.mc[-1, 0] and np.min(np.abs(self.mc[:, 0] - t)) < 0.05
+
+    def imu_room(self, t):
+        """the IMU's position and attitude in the room at t."""
+        R = self.R_rb(t)[0]; p = V.interp(np.array([t]), self.mc[:, 0], self.mc[:, 1:4])[0]
+        Ri = R @ self.C
+        return p + Ri @ self.L, Ri
+
+    def vio_in_room(self, t, Rv, pv):
+        """this drone's VIO world in the room at t, from its VIO pose (Rv, pv: the IMU in the VIO world) and the mocap there."""
+        p_imu, Ri = self.imu_room(t)
+        W = project_rotation(Ri @ Rv.T)
+        return W, p_imu - W @ pv
+
+
+# ---------------------------------------------------------------- one drone's relloc
+def drone_summary(d, ev, window):
+    """compute and link numbers of one drone from its relloc log."""
+    w = (lambda t: window is None or (t is not None and window[0] <= t <= window[1]))
+    start = next((e for e in ev if e.get("ev") == "start"), {})
+    own = [e for e in ev if e.get("ev") == "own_kf"]
+    sent = [e for e in own if e.get("sent") and w(e.get("t_kf"))]
+    sv = [e for e in ev if e.get("ev") == "solve" and w(e.get("t"))]
+    cen = [e for e in ev if e.get("ev") == "census"]
+    stop = next((e for e in reversed(ev) if e.get("ev") == "stop"), None)
+    last = stop or (cen[-1] if cen else {})
+    # skipped keyframes in flight: the census counter at the landing minus the one at the takeoff
+    def counter_in_flight(key):
+        if not cen:
+            return None
+        if window is None:
+            return last.get(key)
+        before = [c.get(key, 0) for c in cen if c["t"] <= window[0]]
+        upto = [c.get(key, 0) for c in cen if c["t"] <= window[1]]
+        return (upto[-1] if upto else 0) - (before[-1] if before else 0)
+    prof = [e["prof"] for e in sent if e.get("prof")]
+    lc = cen[-1] if cen else {}
+    pipe = lc.get("pipeline") if isinstance(lc.get("pipeline"), dict) else {}
+    xf = start.get("xfeat") or ""
+    engine = ("DLA x2" if "DLA core 0+1" in xf else "DLA" if "DLA core" in xf else "GPU" if "TensorRT" in xf else "torch" if xf else "-")
+    mps = start.get("mps") or {}
+    return {
+        "id": start.get("drone"), "engine": engine, "mps": ("yes, prio %s" % mps.get("client_priority")) if mps.get("server") else ("NO" if mps else "-"),
+        "sent": len(sent), "skipped": counter_in_flight("kf_dropped_busy"), "kf_error": counter_in_flight("kf_error"),
+        "send_ms": [pct([e["wait_ms"] + e["proc_ms"] for e in sent], 50), pct([e["wait_ms"] + e["proc_ms"] for e in sent], 90)],
+        "xf_ms": pct([p.get("xf") for p in prof], 50), "tri_ms": pct([p.get("kf") for p in prof], 50),
+        "solves": len(sv), "solve_ms": [pct([e["ms"] for e in sv], 50), pct([e["ms"] for e in sv], 90)],
+        "stale": counter_in_flight("solve_stale"), "drops": sum((pipe.get("drops") or {}).values()) if pipe else None,
+        "clean_stop": stop is not None, "end_t": ev[-1]["t"] if ev else None, "rx_error": last.get("rx_error"),
+        "n_dg_sent": {e["k"]: e.get("n_dg") for e in own if e.get("sent")},
+        "rx_peer": ((last.get("link") or {}).get("rx_peer") if stop else last.get("rx_peer")) or {},
+    }
+
+
+def pair_rows(A, B, evA, evB, sumA, sumB, TA, TB, winA, winB):
+    """link, lock and accuracy numbers of drone A's view of drone B (A <- B)."""
+    idB = sumB["id"] if sumB else None
+    hdr = [e for e in evA if e.get("ev") == "peer_kf" and e.get("peer") == idB]
+    outs = [e for e in evA if e.get("ev") == "output" and e.get("peer") == idB]
+    locks = [e for e in evA if e.get("ev") == "lock" and e.get("peer") == idB]
+    wds = [e for e in evA if e.get("ev") == "withdraw" and e.get("peer") == idB]
+    both = None
+    if winA and winB:
+        both = (max(winA[0], winB[0]), min(winA[1], winB[1]))
+    inw = (lambda t: both is None or both[0] <= t <= both[1])
+    r = {"pair": "%s <- %s" % (A, B)}
+    # ---- link: B's keyframes in the window, how many A heard, datagrams received against sent (whole run, from the counters)
+    sentB = [e for e in evB if e.get("ev") == "own_kf" and e.get("sent") and inw(e["t_kf"])]
+    heard = [h for h in hdr if inw(h["t_hdr"])]
+    r["heard"] = "%d/%d" % (len(heard), len(sentB)) if sentB else "%d/-" % len(heard)
+    rx = (sumA["rx_peer"] or {}).get(str(idB), {}) if sumA else {}
+    dg_sent = sum(v for v in (sumB["n_dg_sent"] or {}).values() if v) if sumB else 0
+    r["lost"] = 100.0 * (1.0 - rx.get("kf", 0) / dg_sent) if dg_sent and rx else None
+    r["late_dup_bad"] = "%s/%s/%s" % (rx.get("late", "-"), rx.get("dup", "-"), rx.get("bad", "-")) if rx else "-"
+    age = [1e3 * (h["t_arr"] - h["t_hdr"]) for h in heard]
+    r["age"] = [pct(age, 50), pct(age, 90)]
+    # ---- locks: the first after both took off, how long A held a lock and a confirmed one, in the window
+    t_from = both[0] if both else (hdr[0]["t_arr"] if hdr else None)
+    first = next((l for l in locks if t_from is None or l["t"] >= t_from), None)
+    r["first_lock"] = (first["t"] - t_from) if (first and t_from is not None) else None
+    r["locks"] = len([l for l in locks if inw(l["t"])]); r["withdrawals"] = len([x for x in wds if inw(x["t"])])
+    if both and outs:
+        t = np.arange(both[0], both[1], 0.1); st = np.array([o["t"] for o in outs]); k = np.searchsorted(st, t, side="right") - 1
+        status = np.array([outs[i]["status"] if i >= 0 else "none" for i in k])
+        r["locked_pct"] = 100.0 * float(np.mean(np.isin(status, ("provisional", "confirmed", "adopted"))))
+        r["confirmed_pct"] = 100.0 * float(np.mean(status == "confirmed"))
+    r["at_end"] = outs[-1]["status"] if outs else "none"
+    # ---- accuracy against the mocap: every header heard while A held an output for B
+    r["graded"] = 0
+    if not (TA and TA.ok and TB and TB.ok):
+        r["acc_note"] = (TA.why if TA and not TA.ok else TB.why if TB and not TB.ok else "no mocap")
+        return r
+    ownA = sorted([e for e in evA if e.get("ev") == "own_kf" and e.get("pose") is not None], key=lambda e: e["t_kf"])
+    tk = np.array([e["t_kf"] for e in ownA]) if ownA else np.zeros(0)
+    e4, e6, ey, tg = [], [], [], []
+    k = -1; so = sorted(outs, key=lambda o: o["t"])
+    for h in heard:
+        while k + 1 < len(so) and so[k + 1]["t"] <= h["t_arr"]:
+            k += 1
+        if k < 0:
+            continue
+        o = so[k]
+        if o["status"] not in ("provisional", "confirmed", "adopted") or o.get("e4") is None:
+            continue
+        if not len(tk):
+            break
+        i = int(np.argmin(np.abs(tk - h["t_arr"])))
+        if abs(tk[i] - h["t_arr"]) > NEAR_S or not TA.covered(tk[i]) or not TB.covered(h["t_hdr"]):
+            continue
+        a = ownA[i]; RvA = euler_R(*a["pose"][0:3]); pvA = np.array(a["pose"][3:6], float)
+        hp = h["pose"]; RvB = euler_R(*hp[0:3]); pvB = np.array(hp[3:6], float)
+        WA, tA = TA.vio_in_room(tk[i], RvA, pvA)
+        pB_room, RiB = TB.imu_room(h["t_hdr"])
+        p_true = WA.T @ (pB_room - tA)
+        WB = project_rotation(RiB @ RvB.T); Rtrue = WA.T @ WB
+        est4 = Rz(o["e4"][0]) @ pvB + np.asarray(o["e4"][1:4], float)
+        e4.append(100.0 * float(np.linalg.norm(est4 - p_true)))
+        dyaw = o["e4"][0] - np.degrees(np.arctan2(Rtrue[1, 0], Rtrue[0, 0]))   # heading of B's VIO world in A's: output - truth
+        ey.append(abs((dyaw + 180.0) % 360.0 - 180.0))
+        if o.get("e6") is not None:
+            R6 = np.asarray(o["e6"][:9], float).reshape(3, 3); t6 = np.asarray(o["e6"][9:12], float)
+            e6.append(100.0 * float(np.linalg.norm(R6 @ pvB + t6 - p_true)))
+        tg.append(h["t_arr"])
+    r["graded"] = len(e4)
+    r["e4"] = [pct(e4, 50), pct(e4, 90), max(e4) if e4 else None]; r["e6"] = [pct(e6, 50), pct(e6, 90)]
+    r["yaw"] = [pct(ey, 50), pct(ey, 90)]; r["over"] = 100.0 * float(np.mean(np.array(e4) > WRONG_CM)) if e4 else None
+    # each lock graded by the first output graded after it (within 2 s): over WRONG_CM = a wrong lock
+    tg = np.array(tg); at = []
+    for l in [l for l in locks if inw(l["t"])]:
+        j = int(np.searchsorted(tg, l["t"])) if len(tg) else 0
+        at.append(e4[j] if j < len(tg) and tg[j] - l["t"] <= 2.0 else None)
+    r["at_lock"] = at[0] if at else None
+    r["wrong_locks"] = sum(1 for x in at if x is not None and x > WRONG_CM) if at else 0
+    r["locks_graded"] = sum(1 for x in at if x is not None)
+    return r
+
+
+def print_tables(log_dir):
+    """Print the relloc tables of one consolidated log folder. Returns the number of drones that ran relloc."""
+    drones = []
+    for d in sorted(glob.glob(os.path.join(str(log_dir), "*", ""))):
+        name = os.path.basename(os.path.normpath(d))
+        if name == "host":
+            continue
+        run = read_json(os.path.join(d, "relloc", "run.json"))
+        ev = read_events(d)
+        if run is None and not ev:
+            continue
+        drones.append({"name": name, "dir": d, "run": run, "ev": ev})
+    if not drones:
+        return 0
+    notes = []
+    for x in drones:
+        try:
+            bag = V.read_bag(x["dir"], x["name"])
+        except Exception as e:                   # one drone's bag must not hide the others
+            bag = None; notes.append("%s: bag not read (%s: %s)" % (x["name"], type(e).__name__, e))
+        x["win"] = V.flight_window(bag) if bag is not None else None
+        x["sum"] = drone_summary(x["name"], x["ev"], x["win"]) if x["ev"] else None
+        vrun = read_json(os.path.join(x["dir"], "vio", "run.json")) or {}
+        lever = ((vrun.get("mount") or {}).get("lever_arm_imu_m")) if isinstance(vrun.get("mount"), dict) else None
+        own = [e for e in x["ev"] if e.get("ev") == "own_kf"]
+        x["truth"] = Truth(bag["mocap"], lever, own, x["win"]) if (bag is not None and own) else None
+        if x["run"] is not None and not x["run"].get("started", True):
+            notes.append("%s: relloc not started: %s" % (x["name"], x["run"].get("problem") or "no reason given"))
+        elif not x["ev"]:
+            notes.append("%s: relloc was started but wrote no log" % x["name"])
+        elif x["sum"] and not x["sum"]["clean_stop"]:
+            notes.append("%s: relloc's log ends without a clean stop (crash, kill or power loss) at %s"
+                         % (x["name"], time.strftime("%H:%M:%S", time.localtime(x["sum"]["end_t"])) if x["sum"]["end_t"] else "?"))
+    ran = [x for x in drones if x["sum"]]
+    if not ran:
+        for n in notes:
+            print("  ! relloc " + n)
+        return len(drones)
+    f = V._f
+    where = "in flight" if all(x["win"] for x in ran) else "whole recording where there was no flight"
+    V.table("RELLOC COMPUTE (%s)" % where,
+            ["Drone", "XFeat on", "MPS", "keyframes sent", "skipped", "keyframe ms p50/p90", "XFeat / triang. ms", "solves", "solve ms p50/p90",
+             "stale / dropped"],
+            [[x["name"], x["sum"]["engine"], x["sum"]["mps"], "%d" % x["sum"]["sent"], f(x["sum"]["skipped"], "%d"), trio(x["sum"]["send_ms"]),
+              "%s / %s" % (f(x["sum"]["xf_ms"], "%.0f"), f(x["sum"]["tri_ms"], "%.0f")), "%d" % x["sum"]["solves"], trio(x["sum"]["solve_ms"]),
+              "%s / %s" % (f(x["sum"]["stale"], "%d"), f(x["sum"]["drops"], "%d"))] for x in ran],
+            ["keyframe ms = from the image set to its packet (waiting for the VIO pose, decoding, XFeat, triangulation); a keyframe comes every",
+             "250 ms, and one that arrives while the sender is busy and another waits replaces it (skipped); XFeat on: DLA x2 = both DLA cores",
+             "solve ms = from the start of a solve to its result; stale = waited more than 1 s in the queue; dropped = for a drone locked meanwhile",
+             "MPS = the CUDA MPS server the GPU is shared through (NO: relloc and the VIO took turns on the GPU)"])
+    rows = []
+    byname = {x["name"]: x for x in ran}
+    for a in ran:
+        for b in ran:
+            if a is b:
+                continue
+            try:
+                rows.append(pair_rows(a["name"], b["name"], a["ev"], b["ev"], a["sum"], b["sum"], a["truth"], b["truth"], a["win"], b["win"]))
+            except Exception as e:
+                notes.append("%s <- %s: not analysed (%s: %s)" % (a["name"], b["name"], type(e).__name__, e))
+    if rows:
+        V.table("RELLOC LINK (while both fly)",
+                ["Pair", "keyframes heard/sent", "datagrams lost %", "late/dup/bad", "keyframe age ms p50/p90"],
+                [[r["pair"], r["heard"], f(r.get("lost"), "%.1f"), r["late_dup_bad"], trio(r["age"])] for r in rows],
+                ["A <- B: what drone A received of drone B; lost: B's keyframe datagrams that never reached A (whole run)",
+                 "keyframe age = from the instant of B's keyframe to its arrival at A (B's sender, the radio, the clocks' offset)"])
+        V.table("RELLOC LOCKS (while both fly)",
+                ["Pair", "first lock s", "locks", "withdrawals", "locked %", "confirmed %", "at the end"],
+                [[r["pair"], f(r.get("first_lock"), "%.2f"), "%d" % r["locks"], "%d" % r["withdrawals"], f(r.get("locked_pct"), "%.0f"),
+                  f(r.get("confirmed_pct"), "%.0f"), r["at_end"]] for r in rows],
+                ["first lock = seconds from the later of the two takeoffs to A's first lock on B; locked = share of the time A published B",
+                 "confirmed = B's own estimate agreed (20 cm / 2 deg): what a consumer should act on"])
+        V.table("RELLOC ACCURACY vs mocap (cm, while A holds a lock on B)",
+                ["Pair", "graded", "where B is: 4-DoF p50/p90/max", "6-DoF p50/p90", "yaw deg p50/p90", "over %d cm %%" % WRONG_CM, "at the first lock",
+                 "wrong locks"],
+                [[r["pair"], "%d" % r["graded"], trio(r.get("e4"), "%.1f") if r.get("graded") else "-",
+                  trio(r.get("e6"), "%.1f") if r.get("graded") else "-", trio(r.get("yaw"), "%.2f") if r.get("graded") else "-",
+                  f(r.get("over"), "%.1f"), f(r.get("at_lock"), "%.1f"),
+                  ("%d of %d" % (r.get("wrong_locks", 0), r.get("locks_graded", 0))) if r.get("graded") else "-"] for r in rows],
+                ["graded = B's keyframe headers A heard while it published B; error = A's output applied to B's VIO position, against B's mocap",
+                 "position carried into A's VIO world through A's own VIO pose at that instant (no fit: VIO drift is not counted)",
+                 "rigid body to IMU: the lever arm of mount.json, the rotation solved on the flight; wrong = over %d cm" % WRONG_CM])
+        for r in rows:
+            if r.get("acc_note"):
+                notes.append("%s: accuracy not graded: %s" % (r["pair"], r["acc_note"]))
+    for n in notes:
+        print("  ! relloc " + n)
+    return len(drones)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="relloc tables of a consolidated log folder")
+    ap.add_argument("--log-dir", required=True, help="Path to consolidated logs")
+    if print_tables(ap.parse_args().log_dir) == 0:
+        print("No drone in this folder ran relloc.")
+    sys.exit(0)

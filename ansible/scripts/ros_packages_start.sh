@@ -68,6 +68,15 @@ sleep $SLEEP_TIME
 
 ros2 daemon stop
 
+{% if enable_relloc | default(false) | bool %}
+# CUDA MPS server for this start (enable_relloc): the VIO, relloc and depth estimation share the GPU through one context, so their
+# kernels run side by side instead of taking turns, and each one's CUDA_MPS_CLIENT_PRIORITY orders them (the VIO 0; relloc and
+# depth 1, see drone_launch.py.j2). Every process of the launch inherits the two variables. Without the server relloc's solves
+# take about twice as long beside the VIO and its queue overflows (perception_pkgs relloc/README.md, "GPU sharing and the
+# receiver"). Stopped with the service (KillMode=control-group); a start finds a server left running and keeps it.
+export CUDA_MPS_PIPE_DIRECTORY={{ base_path }}/mps/pipe CUDA_MPS_LOG_DIRECTORY={{ base_path }}/mps/log
+bash {{ base_path }}/repos/perception_pkgs/relloc/scripts/mps.sh start || echo "[relloc] the CUDA MPS server did not start: the VIO and relloc take turns on the GPU"
+{% endif %}
 # Use exec to replace the shell process with ros2 launch
 # This ensures signals (SIGTERM) from systemd are properly forwarded
 exec ros2 launch {{ base_path }}/launch.py 

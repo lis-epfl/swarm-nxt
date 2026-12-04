@@ -98,7 +98,8 @@ enable_depth: false
 # The estimator flies the flight settings of the perception_pkgs it is built from
 # (vio/vio_deploy/config/flight_stiffness.env and campaign.env, installed by drones_update.yml),
 # not the copy of them that the deploy tool left in the calibration folder: of that copy the
-# launch file takes only the last line, the lens terms of the calibration (OV_NONRADIAL). A
+# launch file takes only what belongs to the calibration, its lens terms (OV_NONRADIAL) and
+# whether it flies the bearing measurement model (OV_KB_BEARING, OV_BEARING_*). Any other
 # change of the flight settings in perception_pkgs therefore reaches every drone with
 # drones_update.yml and the next preflight or relaunch, without a new calibration; vio/run.json
 # in the folder of a start's recording says which settings it flew ("env"). Among them are the
@@ -160,6 +161,31 @@ vio_heading_trim: false
 # p50 110 instead of 118 ms and at most 153 instead of 210 ms (PX4 drops a pose older than
 # about 190 ms). PX4's own position error was unchanged.
 vio_affinity: "0-7:4-7"
+
+# relloc: the relative localization between drones (perception_pkgs branch relloc-flight, relloc/README.md). Each drone that runs
+# it estimates where every other relloc drone's VIO world lies in its own, from their camera keyframes, and publishes it under
+# /<ns>/relloc/ (status, peer<k>/transform, transform_4dof, transform_6dof, position). Set per drone the same way as the VIO
+# (e.g. nxt3.local enable_vio=true enable_relloc=true); it needs the onboard VIO (enable_vio or vio_nav) on that drone, and is
+# useful on two drones or more. It takes effect at the next drones_preflight.yml (the start script starts the CUDA MPS server
+# that the VIO, relloc and depth then share); drones_relaunch.yml renders only the launch file.
+#   enable_relloc    relloc starts after the estimator, on relloc_cpus at nice relloc_nice, below the VIO on the GPU (MPS client
+#                    priority 1; the VIO and depth keep 0 and get 1, see drone_launch.py.j2). It writes its log to
+#                    $ROS_LOG_DIR/relloc (collected by drones_postflight.yml with the rest; analyze_relloc.py prints its tables).
+#   relloc_6dof      true: the 6-DoF output (full rotation) decides when a lock is withdrawn and is the primary `transform`;
+#                    false: the 4-DoF output (heading only). Both are published either way.
+#   relloc_ros_domain  the ROS domain of the datagrams between the drones' relloc (one per network; no drone number, not 0)
+# The drones need torch, kornia and tqdm (tasks/setup-common.yml installs them; drones_command.yml --tags relloc_packages on a
+# drone set up before) and XFeat's engines, which drones_update.yml builds once per drone (relloc_engines_rebuild: true builds
+# them again, e.g. after a JetPack upgrade).
+enable_relloc: false
+relloc_6dof: false
+relloc_cpus: "4-7"
+relloc_nice: 5
+relloc_ros_domain: 100
+relloc_engines_rebuild: false
+# The branch of perception_pkgs that drones_update.yml and host_computer.yml check out (tasks/install-perception.yml): the VIO is
+# built from it too. relloc-flight is main with relloc/ added (it merges main); main has no relloc/.
+perception_pkgs_version: relloc-flight
 
 # OAK USB speed cap.  Default super_plus (10 Gbps).  In short tests nxt10's
 # link was marginal at SUPER_PLUS (X_LINK_ERROR / USB-disconnect stalls)
