@@ -51,7 +51,7 @@
     # into it. 20 is the tool's own default and the point it was validated at; "" leaves
     # the choice to the tool. Cost scales with the span read: every estimator pass replays
     # all of it, and a run is at least two passes.
-    selfcalib_window: "90"
+    selfcalib_window: "120"
     # Seconds of standstill before the takeoff below which the table warns (STILL marked
     # ~). Not a gate: a shorter standstill is calibrated and deployed anyway; the tool only
     # refuses a recording without the 3 s its estimator needs to start (--min-still 3
