@@ -64,6 +64,58 @@
           - "--skip-compress=mcap,db3,jpg,jpeg,png,zst,gz"
       delegate_to: localhost
 
+    # The calibration this flight flew with (a folder of {{ drone_base_path }}/vio_calib, about
+    # 50 kB: the camera and IMU calibration, the estimator settings, the mount), copied next to
+    # its logs as vio_calib/<its name>/. It is the folder the launch file recorded at the start in
+    # vio/run.json ("folder"), not necessarily the one vio_calib/current points at now:
+    # drones_selfcalib.yml, when it ran before this playbook, has moved current to the calibration
+    # it made from this flight. A start without the onboard VIO records none; then the one current
+    # points at is copied (the latest deployed). A drone never calibrated has none.
+    - name: Find the calibration this flight used
+      ansible.builtin.shell: |
+        run={{ drone_base_path }}/logs/latest/vio/run.json
+        cur={{ drone_base_path }}/vio_calib/current
+        d=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("folder") or "")' $run 2>/dev/null)
+        if [ -n "$d" ] && [ -d "$d" ]; then
+          echo "$d"; echo "the one this flight's estimator used (vio/run.json)"; exit 0
+        fi
+        why="this start recorded none (no onboard VIO)"
+        [ -n "$d" ] && why="the one this flight's estimator used, $d, is gone"
+        c=$(readlink -f $cur 2>/dev/null)
+        if [ -n "$c" ] && [ -d "$c" ]; then
+          echo "$c"; echo "the one vio_calib/current points at now: $why"; exit 0
+        fi
+        echo; echo "none: $why, and there is no $cur"
+      args:
+        executable: /bin/bash
+      register: flight_calib
+      changed_when: false
+      failed_when: false
+
+    - name: Copy that calibration next to the flight's logs
+      when: (flight_calib.stdout_lines | default([''], true) | first) | length > 0
+      ansible.posix.synchronize:
+        mode: pull
+        src: "{{ flight_calib.stdout_lines | first }}/"
+        dest: "{{ host_base_path }}/consolidated_logs/latest/{{ ansible_hostname }}/vio_calib/{{ flight_calib.stdout_lines | first | basename }}/"
+        recursive: yes
+        archive: yes
+        rsync_opts:
+          - "--mkpath"
+      delegate_to: localhost
+      register: flight_calib_copy
+      failed_when: false
+
+    - name: Say which calibration was copied
+      ansible.builtin.debug:
+        msg: >-
+          {%- set lines = flight_calib.stdout_lines | default([], true) -%}
+          {%- if lines | length < 2 -%}calibration: not found ({{ flight_calib.stderr | default('', true) | trim | default('no output', true) }})
+          {%- elif not lines[0] -%}calibration: {{ lines[1] }}
+          {%- elif flight_calib_copy.failed | default(false) or flight_calib_copy.rc | default(0) != 0 -%}calibration {{ lines[0] }} NOT copied ({{ flight_calib_copy.msg | default('', true) | trim }}): {{ lines[1] }}
+          {%- else -%}calibration {{ lines[0] | basename }} copied to vio_calib/{{ lines[0] | basename }}/: {{ lines[1] }}
+          {%- endif -%}
+
     - name: Pull MPC and Planner logs
       ansible.posix.synchronize:
         mode: pull
