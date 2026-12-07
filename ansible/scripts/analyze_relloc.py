@@ -13,6 +13,9 @@ It reads, per drone:
   relloc/relloc_<id>_<time>.jsonl  relloc's own log, written while it runs: every keyframe it made (sent or not, with where its time went),
                                    every keyframe header it heard from another drone (that drone's VIO pose), every solve, lock, withdrawal
                                    and change of its output, its counters every 5 s, and a last line at a clean stop
+  relloc/tx_dump.pkl, rx_dump.pkl  relloc's dumps (perception_pkgs relloc/live/dump.py, streams of pickles: read only your own drones'):
+                                   every keyframe it sent with its datagrams, and every datagram it received with its arrival time and
+                                   topic. Matched byte for byte, B's TX against A's RX: which of B's keyframes reached A, whole or not
   bag/*.mcap                       the mocap and PX4's land detector (analyze_vio.read_bag, read once for both tables)
   vio/run.json                     the lever arm of the calibration's mount.json (the IMU's position from the rigid body's origin)
 Nothing is printed when no drone ran relloc. Numbers are over the flight (PX4's land detector, takeoff to landing); a recording without
@@ -25,9 +28,12 @@ rotation between rigid body and IMU, which mount.json does not hold, is solved p
 mocap's, after a position fit). Graded: every keyframe header of B that A heard while A held a lock on B, with the output A held then.
 """
 import argparse
+import collections
 import glob
+import hashlib
 import json
 import os
+import pickle
 import sys
 import time
 
@@ -54,6 +60,32 @@ def read_events(drone_dir):
                 e["_file"] = os.path.basename(path)
                 ev.append(e)
     return ev
+
+
+def read_dump(path):
+    """(records, status) of one dump file: every complete record in order; status False when read to its end, True when it ends inside a
+    record (crash, power loss), or the error that stopped the reading when a record cannot be rebuilt here."""
+    out = []
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        while f.tell() < size:
+            try:
+                out.append(pickle.load(f))
+            except (EOFError, pickle.UnpicklingError):      # what a cut or a zero-filled tail raises
+                return out, True
+            except Exception as e:                           # e.g. a class this python lacks
+                return out, "%s: %s" % (type(e).__name__, e)
+    return out, False
+
+
+def read_dumps(drone_dir):
+    """{'tx': [(file, records, status), ...], 'rx': [...]}: oldest file first (a relloc restarted within one start writes its dumps
+    under the name with the time appended)."""
+    out = {}
+    for w in ("tx", "rx"):
+        files = sorted(glob.glob(os.path.join(drone_dir, "relloc", w + "_dump*.pkl")), key=os.path.getmtime)
+        out[w] = [(os.path.basename(p),) + read_dump(p) for p in files]
+    return out
 
 
 def read_json(path):
@@ -268,6 +300,48 @@ def pair_rows(A, B, evA, evB, sumA, sumB, TA, TB, winA, winB):
     return r
 
 
+def dump_row(A, B, dA, dB, idB):
+    """A <- B from the dumps: every datagram of B's keyframe topics in A's RX dump, matched byte for byte to the keyframes in B's TX dump."""
+    H = (lambda b: hashlib.blake2b(b, digest_size=16).digest())
+    sent, nd = {}, {}
+    for fi, (_, recs, _) in enumerate(dB.get("tx") or []):
+        for r in recs:
+            if "dg" not in r:
+                continue
+            key = (fi, r["k"]); nd[key] = len(r["dg"])
+            for j, g in enumerate(r["dg"]):
+                sent[H(g)] = (key, j)
+    kf_topics = ("/relloc/kf4/d%s" % idB, "/relloc/kf1/d%s" % idB); ctl_topic = "/relloc/ctl/d%s" % idB
+    pair_topic = "/relloc/dg/d%s" % idB          # pair mode (RELLOC_GRAPH=0): B's keyframes, calibrations and estimates on one topic
+    got = collections.defaultdict(set); via = collections.defaultdict(set); dup = ctl = unknown = 0; graph = udp = False
+    for _, recs, _ in dA.get("rx") or []:
+        for r in recs:
+            for _t, src, g in r.get("rx", ()):
+                tp = src[1] if isinstance(src, (tuple, list)) and len(src) == 2 and src[0] == "ros2" else None   # udp: (ip, port)
+                udp = udp or tp is None
+                if tp == ctl_topic:
+                    ctl += 1; continue
+                if tp is not None and tp not in kf_topics and tp != pair_topic:
+                    continue
+                m = sent.get(H(g))
+                if m is None:
+                    if tp == pair_topic:
+                        ctl += 1                     # B's calibration or estimate
+                    elif tp is not None:
+                        unknown += 1
+                    continue
+                key, j = m
+                dup += 1 if j in got[key] else 0
+                got[key].add(j)
+                if tp in kf_topics:
+                    graph = True; via[key].add(tp.split("/")[2])
+    full = sum(1 for k in got if len(got[k]) == nd[k]); exp = sum(nd[k] for k in got)
+    return {"pair": "%s <- %s" % (A, B), "sent": len(nd), "reached": len(got), "complete": full, "partial": len(got) - full,
+            "lost": 100.0 * (exp - sum(len(v) for v in got.values())) / exp if exp else None,
+            "via": ("%d / %d" % (sum(1 for v in via.values() if "kf4" in v), sum(1 for v in via.values() if "kf1" in v))) if graph else "-",
+            "dup": dup, "ctl": None if (udp and not ctl) else ctl, "unknown": unknown}   # udp: the source names no topic
+
+
 def print_tables(log_dir):
     """Print the relloc tables of one consolidated log folder. Returns the number of drones that ran relloc."""
     drones = []
@@ -353,6 +427,45 @@ def print_tables(log_dir):
         for r in rows:
             if r.get("acc_note"):
                 notes.append("%s: accuracy not graded: %s" % (r["pair"], r["acc_note"]))
+    # ---- the dumps: what each drone sent and what each received, datagram for datagram
+    for x in ran:
+        x["dumps"] = read_dumps(x["dir"])
+        for w in ("tx", "rx"):
+            for name, recs, st in x["dumps"][w]:
+                if st is True:
+                    notes.append("%s: relloc/%s ends inside a record (relloc did not stop cleanly): read up to there" % (x["name"], name))
+                elif st:
+                    notes.append("%s: relloc/%s not readable here after record %d (%s): not compared" % (x["name"], name, len(recs), st))
+        last = next((e for e in reversed(x["ev"]) if e.get("ev") in ("stop", "census") and e.get("dumps")), None)
+        for w, s in sorted(((last or {}).get("dumps") or {}).items()):
+            if s.get("dropped") or s.get("error"):
+                notes.append("%s: relloc's %s dump %s: %s records dropped (the disk fell behind or the file failed)%s"
+                             % (x["name"], w.upper(), s.get("file"), s.get("dropped"), (", error " + s["error"]) if s.get("error") else ""))
+    drows = []
+    for a in ran:
+        for b in ran:
+            if a is b or not (a["dumps"]["rx"] and b["dumps"]["tx"]):
+                continue
+            if any(isinstance(st, str) for _, _, st in a["dumps"]["rx"] + b["dumps"]["tx"]):
+                continue                             # an unreadable dump: noted above, its datagrams would read as missing
+
+            try:
+                drows.append(dump_row(a["name"], b["name"], a["dumps"], b["dumps"], b["sum"]["id"]))
+            except Exception as e:
+                notes.append("%s <- %s: dumps not analysed (%s: %s)" % (a["name"], b["name"], type(e).__name__, e))
+    if drows:
+        V.table("RELLOC DATAGRAMS (from the dumps, whole run)",
+                ["Pair", "B's keyframes sent", "reached A", "complete / partial", "datagrams lost %", "via kf4 / kf1", "duplicates",
+                 "control from B"],
+                [[r["pair"], "%d" % r["sent"], "%d" % r["reached"], "%d / %d" % (r["complete"], r["partial"]), f(r["lost"], "%.2f"), r["via"],
+                  "%d" % r["dup"], f(r["ctl"], "%d")] for r in drows],
+                ["A <- B: B's TX dump against A's RX dump, datagram for datagram. reached = B's keyframes A received any datagram of: all of them",
+                 "while A searched B (4 Hz), every 4th while it updated (1 Hz); lost = the datagrams missing from those keyframes; duplicates =",
+                 "datagrams received twice (one keyframe's 4 Hz and 1 Hz copies at a switch); control = B's heartbeats and calibrations"])
+        for r in drows:
+            if r["unknown"]:
+                notes.append("%s: %d datagrams on B's keyframe topics are not in B's TX dump (records dropped, or the file cut)"
+                             % (r["pair"], r["unknown"]))
     for n in notes:
         print("  ! relloc " + n)
     return len(drones)

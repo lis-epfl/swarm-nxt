@@ -389,7 +389,14 @@ def generate_launch_description():
     # PX4's IMU. Its datagrams to the other drones travel in their own ROS domain (relloc_ros_domain), which needs no bridge; its
     # outputs are /{{ ns }}/relloc/status and /{{ ns }}/relloc/peer<k>/{transform,transform_4dof,transform_6dof,position}, which the
     # bag records; its log goes to relloc/ of this start's folder, collected by drones_postflight.yml with the rest
-    # (analyze_relloc.py). run_relloc.sh starts it below the VIO on the GPU (MPS client priority 1; the start script started the
+    # (analyze_relloc.py), and so do its two dumps: tx_dump.pkl, every keyframe it sends (with its datagrams, send time and pose),
+    # and rx_dump.pkl, every datagram it receives from the other drones (keyframes, heartbeats, calibrations, with arrival time and
+    # topic). relloc writes them from what it sends and receives anyway, so they cost no radio traffic, and from threads of their own,
+    # so a slow disk drops dump records instead of holding relloc up (perception_pkgs relloc/live/dump.py). Keyframes go out from
+    # the take-off latch until the stack stops, after the landing too: about 10 MB per minute sent, and 2.5 MB per minute received
+    # per drone at 1 Hz (10 MB at 4 Hz). It needs a perception_pkgs with relloc/live/dump.py (drones_update.yml): an older relloc
+    # ignores the RX dump and writes the TX dump from its sender thread.
+    # run_relloc.sh starts it below the VIO on the GPU (MPS client priority 1; the start script started the
     # MPS server) and on relloc_cpus at nice relloc_nice. Like the estimator, nothing here may stop the launch: a relloc that cannot
     # start costs relloc, and the launch log says why ("[relloc]"); relloc/run.json keeps what was asked and what was done.
     import glob
@@ -426,6 +433,7 @@ def generate_launch_description():
             "RELLOC_6DOF": "1" if relloc_run["relloc_6dof"] else "0",
             "RELLOC_TRANSPORT": "ros2", "RELLOC_ROS_DOMAIN": str(relloc_run["relloc_ros_domain"]),
             "RELLOC_CPUS": relloc_run["relloc_cpus"], "RELLOC_NICE": str(relloc_run["relloc_nice"]),
+            "RELLOC_TX_DUMP": os.path.join(relloc_log, "tx_dump.pkl"), "RELLOC_RX_DUMP": os.path.join(relloc_log, "rx_dump.pkl"),
         }
         vio_actions.append(ExecuteProcess(
             cmd=["bash", relloc_sh],
