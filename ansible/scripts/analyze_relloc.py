@@ -28,12 +28,14 @@ rotation between rigid body and IMU, which mount.json does not hold, is solved p
 mocap's, after a position fit). Graded: every keyframe header of B that A heard while A held a lock on B, with the output A held then.
 """
 import argparse
+import bisect
 import collections
 import glob
 import hashlib
 import json
 import os
 import pickle
+import struct
 import sys
 import time
 
@@ -86,6 +88,63 @@ def read_dumps(drone_dir):
         files = sorted(glob.glob(os.path.join(drone_dir, "relloc", w + "_dump*.pkl")), key=os.path.getmtime)
         out[w] = [(os.path.basename(p),) + read_dump(p) for p in files]
     return out
+
+
+H = (lambda b: hashlib.blake2b(b, digest_size=16).digest())   # a datagram's identity when matching dumps
+
+
+def tx_index(d):
+    """B's TX dump as ({datagram hash: (keyframe, index)}, {keyframe: datagrams}); ({}, {}) without one."""
+    sent, nd = {}, {}
+    for _, recs, _ in (d or {}).get("tx") or []:
+        for r in recs:
+            if "dg" in r:
+                nd[r["k"]] = len(r["dg"])
+                for j, g in enumerate(r["dg"]):
+                    sent[H(g)] = (r["k"], j)
+    return sent, nd
+
+
+def readable(d, w):
+    return bool((d or {}).get(w)) and not any(isinstance(st, str) for _, _, st in d[w])
+
+
+# relloc's heartbeat (perception_pkgs relloc/live/graph.py, version 3): header, then one record per lock the drone holds
+HB_HDR = struct.Struct("<2sBBBBIdfff6sB")     # magic, version, drone, epoch, flags, session, time, position, MAC, locks
+HB_EDG = struct.Struct("<BBHfffffffBH")       # peer, peer epoch, lock id, ...
+
+
+def hb_locks(g):
+    """(drone, {(peer, lock id), ...}) of a relloc heartbeat datagram, None for any other datagram."""
+    if len(g) < HB_HDR.size or g[:2] != b"RH":
+        return None
+    try:
+        h = HB_HDR.unpack_from(g, 0)
+        if h[1] != 3:
+            return None
+        return h[2], {(u[0], u[2]) for u in (HB_EDG.unpack_from(g, HB_HDR.size + i * HB_EDG.size) for i in range(h[11]))}
+    except struct.error:
+        return None
+
+
+SETUP_S = 0.5    # a keyframe sent this soon after A changed what it asks of B is not counted as requested: the subscription is being set up
+
+
+def requested_fn(evA, idB):
+    """whether A asked for B's keyframe k sent at t: graph mode (A's start line has 'graph') every keyframe while A searched B and every
+    4th while it updated it, from A's graph_jobs lines; pair mode and udp: every keyframe."""
+    start = next((e for e in evA if e.get("ev") == "start"), {})
+    if "graph" not in start:
+        return lambda t, k: True
+    jobs = sorted((e["t"], set(e.get("search") or ()), set(e.get("update") or ())) for e in evA if e.get("ev") == "graph_jobs")
+    times = [j[0] for j in jobs]
+
+    def req(t, k):
+        i = bisect.bisect_right(times, t) - 1
+        if i < 0 or t - jobs[i][0] < SETUP_S:
+            return False
+        return idB in jobs[i][1] or (idB in jobs[i][2] and k % 4 == 0)
+    return req
 
 
 def read_json(path):
@@ -212,13 +271,12 @@ def drone_summary(d, ev, window):
         "solves": len(sv), "solve_ms": [pct([e["ms"] for e in sv], 50), pct([e["ms"] for e in sv], 90)],
         "stale": counter_in_flight("solve_stale"), "drops": sum((pipe.get("drops") or {}).values()) if pipe else None,
         "clean_stop": stop is not None, "end_t": ev[-1]["t"] if ev else None, "rx_error": last.get("rx_error"),
-        "n_dg_sent": {e["k"]: e.get("n_dg") for e in own if e.get("sent")},
         "rx_peer": ((last.get("link") or {}).get("rx_peer") if stop else last.get("rx_peer")) or {},
     }
 
 
-def pair_rows(A, B, evA, evB, sumA, sumB, TA, TB, winA, winB):
-    """link, lock and accuracy numbers of drone A's view of drone B (A <- B)."""
+def pair_rows(A, B, evA, evB, sumA, sumB, TA, TB, winA, winB, dA=None, dB=None):
+    """link, lock and accuracy numbers of drone A's view of drone B (A <- B); dA, dB: their dumps (read_dumps), when there are any."""
     idB = sumB["id"] if sumB else None
     hdr = [e for e in evA if e.get("ev") == "peer_kf" and e.get("peer") == idB]
     outs = [e for e in evA if e.get("ev") == "output" and e.get("peer") == idB]
@@ -229,15 +287,32 @@ def pair_rows(A, B, evA, evB, sumA, sumB, TA, TB, winA, winB):
         both = (max(winA[0], winB[0]), min(winA[1], winB[1]))
     inw = (lambda t: both is None or both[0] <= t <= both[1])
     r = {"pair": "%s <- %s" % (A, B)}
-    # ---- link: B's keyframes in the window, how many A heard, datagrams received against sent (whole run, from the counters)
-    sentB = [e for e in evB if e.get("ev") == "own_kf" and e.get("sent") and inw(e["t_kf"])]
-    heard = [h for h in hdr if inw(h["t_hdr"])]
-    r["heard"] = "%d/%d" % (len(heard), len(sentB)) if sentB else "%d/-" % len(heard)
+    # ---- link: the keyframes of B that A asked for in the window (requested_fn), how many it heard, and, with the dumps, how many of
+    # their datagrams never reached it. Keyframes A did not ask for are not sent to it at all (a topic goes on the radio only while
+    # someone subscribes to it), so they are not counted.
+    heard = [h for h in hdr if inw(h["t_hdr"])]           # every header of B that A heard in the window (graded below)
+    req = requested_fn(evA, idB)
+    reqB = [e for e in evB if e.get("ev") == "own_kf" and e.get("sent") and inw(e["t_kf"]) and req(e["t"], e["k"])]
+    reqk = {e["k"] for e in reqB}
+    heardk = {h["kf"] for h in hdr}
+    r["requested"] = len(reqB) if sumB else None
+    r["heard"] = len([e for e in reqB if e["k"] in heardk])
+    r["missed"] = (r["requested"] - r["heard"]) if sumB else None
+    r["lost"] = None
+    if readable(dA, "rx") and readable(dB, "tx") and reqk:
+        sent, nd = tx_index(dB)
+        got = collections.defaultdict(set)
+        for _, recs, _ in dA["rx"]:
+            for rec in recs:
+                for _t, _src, g in rec.get("rx", ()):
+                    m = sent.get(H(g))
+                    if m and m[0] in reqk:
+                        got[m[0]].add(m[1])
+        exp = sum(nd[k] for k in reqk if k in nd)
+        r["lost"] = 100.0 * (exp - sum(len(got[k]) for k in reqk if k in nd)) / exp if exp else None
     rx = (sumA["rx_peer"] or {}).get(str(idB), {}) if sumA else {}
-    dg_sent = sum(v for v in (sumB["n_dg_sent"] or {}).values() if v) if sumB else 0
-    r["lost"] = 100.0 * (1.0 - rx.get("kf", 0) / dg_sent) if dg_sent and rx else None
     r["late_dup_bad"] = "%s/%s/%s" % (rx.get("late", "-"), rx.get("dup", "-"), rx.get("bad", "-")) if rx else "-"
-    age = [1e3 * (h["t_arr"] - h["t_hdr"]) for h in heard]
+    age = [1e3 * (h["t_arr"] - h["t_hdr"]) for h in hdr if inw(h["t_hdr"]) and (h["kf"] in reqk or not sumB)]
     r["age"] = [pct(age, 50), pct(age, 90)]
     # ---- locks: the first after both took off, how long A held a lock and a confirmed one, in the window
     t_from = both[0] if both else (hdr[0]["t_arr"] if hdr else None)
@@ -342,6 +417,52 @@ def dump_row(A, B, dA, dB, idB):
             "dup": dup, "ctl": None if (udp and not ctl) else ctl, "unknown": unknown}   # udp: the source names no topic
 
 
+def lock_rows(ran):
+    """each lock A made on B: the newest of B's keyframes in it, from that keyframe's instant to B sending it, the radio, A's queue and
+    solves up to the lock, and from the lock to the last other drone receiving a heartbeat of A's that carries it (graph mode: the
+    heartbeats carry the locks; their RX dumps say when each arrived)."""
+    byid = {x["sum"]["id"]: x for x in ran if x["sum"].get("id") is not None}
+    ms = (lambda x, y: 1e3 * (y - x) if (x is not None and y is not None) else None)
+    out = []
+    for a in ran:
+        ida, ev = a["sum"]["id"], a["ev"]
+        for L in [e for e in ev if e.get("ev") == "lock"]:
+            idb = L.get("peer"); b = byid.get(idb)
+            js = [m[1] for m in (L.get("members") or []) if len(m) > 1]
+            if not js:
+                continue
+            j = max(js)
+            kfB = next((e for e in (b["ev"] if b else []) if e.get("ev") == "own_kf" and e.get("sent") and e.get("k") == j), None)
+            t_kf = kfB["t_kf"] if kfB else next((s["t_peer"] for s in ev if s.get("ev") == "solve" and s.get("peer") == idb and s.get("j") == j), None)
+            # sent: the TX dump's send time, else when the keyframe was ready (start + wait + processing: just before the send; the
+            # own_kf line itself is written after the send and the bookkeeping that follows it)
+            t_sent = (kfB["t_start"] + (kfB["wait_ms"] + kfB["proc_ms"]) / 1e3) if (kfB and kfB.get("t_start") is not None) else None
+            t_arr = None
+            if b and readable(a.get("dumps"), "rx") and readable(b.get("dumps"), "tx"):
+                rec = next((r for _, recs, _ in b["dumps"]["tx"] for r in recs if r.get("k") == j and "dg" in r), None)
+                if rec:
+                    t_sent, hs = rec["t_sent"], {H(g) for g in rec["dg"]}
+                    ts = [t for _, recs, _ in a["dumps"]["rx"] for x in recs for t, _s, g in x.get("rx", ()) if H(g) in hs]
+                    t_arr = max(ts) if ts else None
+            if t_arr is None:   # without the dumps: the keyframe's header (relloc's peer_kf)
+                t_arr = next((h["t_arr"] for h in ev if h.get("ev") == "peer_kf" and h.get("peer") == idb and h.get("kf") == j), None)
+            lid = next((e["lid"] for e in ev if e.get("ev") == "graph_edge" and e.get("what") == "own" and e.get("peer") == idb
+                        and L["t"] - 0.01 <= e["t"] <= L["t"] + 0.2), None)
+            reach, others = None, [x for x in ran if x is not a]
+            if lid is not None and others and all(readable(x.get("dumps"), "rx") for x in others):
+                got = []
+                for x in others:
+                    t_x = next((t for _, recs, _ in x["dumps"]["rx"] for rec in recs for t, _s, g in rec.get("rx", ())
+                                if t >= L["t"] - 0.005 and (hb_locks(g) or (None, ()))[0] == ida and (idb, lid) in hb_locks(g)[1]), None)
+                    got.append(t_x)
+                reach = max(got) if all(t is not None for t in got) else None
+            t0 = max(a["win"][0], b["win"][0]) if (b and a["win"] and b["win"]) else None
+            out.append({"pair": "%s <- %s" % (a["name"], b["name"] if b else idb), "at": (L["t"] - t0) if t0 else None, "kf": j,
+                        "built": ms(t_kf, t_sent), "radio": ms(t_sent, t_arr), "solved": ms(t_arr, L["t"]), "announced": ms(L["t"], reach),
+                        "to_lock": ms(t_kf, L["t"]), "to_all": ms(t_kf, reach), "t": L["t"]})
+    return sorted(out, key=lambda r: r["t"])
+
+
 def print_tables(log_dir):
     """Print the relloc tables of one consolidated log folder. Returns the number of drones that ran relloc."""
     drones = []
@@ -392,42 +513,7 @@ def print_tables(log_dir):
              "250 ms, and one that arrives while the sender is busy and another waits replaces it (skipped); XFeat on: DLA x2 = both DLA cores",
              "solve ms = from the start of a solve to its result; stale = waited more than 1 s in the queue; dropped = for a drone locked meanwhile",
              "MPS = the CUDA MPS server the GPU is shared through (NO: relloc and the VIO took turns on the GPU)"])
-    rows = []
-    byname = {x["name"]: x for x in ran}
-    for a in ran:
-        for b in ran:
-            if a is b:
-                continue
-            try:
-                rows.append(pair_rows(a["name"], b["name"], a["ev"], b["ev"], a["sum"], b["sum"], a["truth"], b["truth"], a["win"], b["win"]))
-            except Exception as e:
-                notes.append("%s <- %s: not analysed (%s: %s)" % (a["name"], b["name"], type(e).__name__, e))
-    if rows:
-        V.table("RELLOC LINK (while both fly)",
-                ["Pair", "keyframes heard/sent", "datagrams lost %", "late/dup/bad", "keyframe age ms p50/p90"],
-                [[r["pair"], r["heard"], f(r.get("lost"), "%.1f"), r["late_dup_bad"], trio(r["age"])] for r in rows],
-                ["A <- B: what drone A received of drone B; lost: B's keyframe datagrams that never reached A (whole run)",
-                 "keyframe age = from the instant of B's keyframe to its arrival at A (B's sender, the radio, the clocks' offset)"])
-        V.table("RELLOC LOCKS (while both fly)",
-                ["Pair", "first lock s", "locks", "withdrawals", "locked %", "confirmed %", "at the end"],
-                [[r["pair"], f(r.get("first_lock"), "%.2f"), "%d" % r["locks"], "%d" % r["withdrawals"], f(r.get("locked_pct"), "%.0f"),
-                  f(r.get("confirmed_pct"), "%.0f"), r["at_end"]] for r in rows],
-                ["first lock = seconds from the later of the two takeoffs to A's first lock on B; locked = share of the time A published B",
-                 "confirmed = B's own estimate agreed (20 cm / 2 deg): what a consumer should act on"])
-        V.table("RELLOC ACCURACY vs mocap (cm, while A holds a lock on B)",
-                ["Pair", "graded", "where B is: 4-DoF p50/p90/max", "6-DoF p50/p90", "yaw deg p50/p90", "over %d cm %%" % WRONG_CM, "at the first lock",
-                 "wrong locks"],
-                [[r["pair"], "%d" % r["graded"], trio(r.get("e4"), "%.1f") if r.get("graded") else "-",
-                  trio(r.get("e6"), "%.1f") if r.get("graded") else "-", trio(r.get("yaw"), "%.2f") if r.get("graded") else "-",
-                  f(r.get("over"), "%.1f"), f(r.get("at_lock"), "%.1f"),
-                  ("%d of %d" % (r.get("wrong_locks", 0), r.get("locks_graded", 0))) if r.get("graded") else "-"] for r in rows],
-                ["graded = B's keyframe headers A heard while it published B; error = A's output applied to B's VIO position, against B's mocap",
-                 "position carried into A's VIO world through A's own VIO pose at that instant (no fit: VIO drift is not counted)",
-                 "rigid body to IMU: the lever arm of mount.json, the rotation solved on the flight; wrong = over %d cm" % WRONG_CM])
-        for r in rows:
-            if r.get("acc_note"):
-                notes.append("%s: accuracy not graded: %s" % (r["pair"], r["acc_note"]))
-    # ---- the dumps: what each drone sent and what each received, datagram for datagram
+    # ---- the dumps: what each drone sent and what each received, datagram for datagram (the LINK, LOCK LATENCY and DATAGRAMS tables)
     for x in ran:
         x["dumps"] = read_dumps(x["dir"])
         for w in ("tx", "rx"):
@@ -441,6 +527,58 @@ def print_tables(log_dir):
             if s.get("dropped") or s.get("error"):
                 notes.append("%s: relloc's %s dump %s: %s records dropped (the disk fell behind or the file failed)%s"
                              % (x["name"], w.upper(), s.get("file"), s.get("dropped"), (", error " + s["error"]) if s.get("error") else ""))
+    rows = []
+    for a in ran:
+        for b in ran:
+            if a is b:
+                continue
+            try:
+                rows.append(pair_rows(a["name"], b["name"], a["ev"], b["ev"], a["sum"], b["sum"], a["truth"], b["truth"], a["win"], b["win"],
+                                      a["dumps"], b["dumps"]))
+            except Exception as e:
+                notes.append("%s <- %s: not analysed (%s: %s)" % (a["name"], b["name"], type(e).__name__, e))
+    if rows:
+        V.table("RELLOC LINK (while both fly)",
+                ["Pair", "keyframes requested", "heard", "missed", "datagrams lost %", "late/dup/bad", "keyframe age ms p50/p90"],
+                [[r["pair"], f(r.get("requested"), "%d"), "%d" % r["heard"], f(r.get("missed"), "%d"), f(r.get("lost"), "%.2f"), r["late_dup_bad"],
+                  trio(r["age"])] for r in rows],
+                ["A <- B: the keyframes of B that A asked for: in graph mode every one while A searched B (4 Hz) and every 4th while it updated",
+                 "it (1 Hz), from A's graph_jobs lines, not counting one sent within %.1f s of a change (the subscription being set up); in pair" % SETUP_S,
+                 "mode every one. A keyframe nobody asks for never goes on the radio. heard = its header reached A; missed = it never did",
+                 "lost = the requested keyframes' datagrams missing from A's RX dump (- without the dumps); late/dup/bad: relloc's counters,",
+                 "whole run; keyframe age = from the instant of B's keyframe to its arrival at A (B's sender, the radio, the clocks' offset)"])
+        V.table("RELLOC LOCKS (while both fly)",
+                ["Pair", "first lock s", "locks", "withdrawals", "locked %", "confirmed %", "at the end"],
+                [[r["pair"], f(r.get("first_lock"), "%.2f"), "%d" % r["locks"], "%d" % r["withdrawals"], f(r.get("locked_pct"), "%.0f"),
+                  f(r.get("confirmed_pct"), "%.0f"), r["at_end"]] for r in rows],
+                ["first lock = seconds from the later of the two takeoffs to A's first lock on B; locked = share of the time A published B",
+                 "confirmed = B's own estimate agreed (20 cm / 2 deg): what a consumer should act on"])
+    try:
+        lrows = lock_rows(ran)
+    except Exception as e:
+        lrows = []; notes.append("lock latency not analysed (%s: %s)" % (type(e).__name__, e))
+    if lrows:
+        V.table("RELLOC LOCK LATENCY (each lock, ms)",
+                ["Pair", "lock at s", "B's keyframe", "built", "radio", "solved", "announced", "keyframe -> lock", "keyframe -> all drones"],
+                [[r["pair"], f(r["at"], "%.2f"), "%d" % r["kf"], f(r["built"], "%.0f"), f(r["radio"], "%.0f"), f(r["solved"], "%.0f"),
+                  f(r["announced"], "%.0f"), f(r["to_lock"], "%.0f"), f(r["to_all"], "%.0f")] for r in lrows],
+                ["B's keyframe = the newest of B's keyframes in A's lock (A's own keyframes in it can be newer); lock at = s from the later takeoff",
+                 "built = from the keyframe's instant to B sending it (VIO pose, XFeat, triangulation); radio = to its last datagram at A (its",
+                 "header without the dumps); solved = A's queue and solves up to the lock; announced = to the last other drone receiving a",
+                 "heartbeat of A's that carries the lock (their RX dumps; - without them or in pair mode); keyframe -> all drones = the whole chain"])
+        V.table("RELLOC ACCURACY vs mocap (cm, while A holds a lock on B)",
+                ["Pair", "graded", "where B is: 4-DoF p50/p90/max", "6-DoF p50/p90", "yaw deg p50/p90", "over %d cm %%" % WRONG_CM, "at the first lock",
+                 "wrong locks"],
+                [[r["pair"], "%d" % r["graded"], trio(r.get("e4"), "%.1f") if r.get("graded") else "-",
+                  trio(r.get("e6"), "%.1f") if r.get("graded") else "-", trio(r.get("yaw"), "%.2f") if r.get("graded") else "-",
+                  f(r.get("over"), "%.1f"), f(r.get("at_lock"), "%.1f"),
+                  ("%d of %d" % (r.get("wrong_locks", 0), r.get("locks_graded", 0))) if r.get("graded") else "-"] for r in rows],
+                ["graded = B's keyframe headers A heard while it published B; error = A's output applied to B's VIO position, against B's mocap",
+                 "position carried into A's VIO world through A's own VIO pose at that instant (no fit: VIO drift is not counted)",
+                 "rigid body to IMU: the lever arm of mount.json, the rotation solved on the flight; wrong = over %d cm" % WRONG_CM])
+        for r in rows:
+            if r.get("acc_note"):
+                notes.append("%s: accuracy not graded: %s" % (r["pair"], r["acc_note"]))
     drows = []
     for a in ran:
         for b in ran:
