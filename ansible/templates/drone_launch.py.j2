@@ -386,7 +386,8 @@ def generate_launch_description():
     # ---- relloc: relative localization between drones (enable_relloc in group_vars/all; perception_pkgs relloc-flight,
     # relloc/README.md) ------------------------------------------------------------------------------------------------------
     # It starts only with the estimator: it takes the estimator's pose (/vio/poseimu), the cameras and the calibration folder, and
-    # PX4's IMU. Its datagrams to the other drones travel in their own ROS domain (relloc_ros_domain), which needs no bridge; its
+    # PX4's IMU. Its datagrams to the other drones travel in this drone's domain and the fleet bridge carries them to the other
+    # relloc drones (drone_bridge_config.yaml.j2), or, with relloc_ros_domain set to a number, in that domain without a bridge; its
     # outputs are /{{ ns }}/relloc/status and /{{ ns }}/relloc/peer<k>/{transform,transform_4dof,transform_6dof,position}, which the
     # bag records; its log goes to relloc/ of this start's folder, collected by drones_postflight.yml with the rest
     # (analyze_relloc.py), and so do its two dumps: tx_dump.pkl, every keyframe it sends (with its datagrams, send time and pose),
@@ -407,7 +408,8 @@ def generate_launch_description():
         "relloc_6dof": {{ 'True' if (relloc_6dof | default(false) | bool) else 'False' }},
         "relloc_cpus": "{{ relloc_cpus | default('4-7') }}",
         "relloc_nice": {{ relloc_nice | default(5) | int }},
-        "relloc_ros_domain": {{ relloc_ros_domain | default(100) | int }},
+        # "" = this drone's own domain (RELLOC_ROS_DOMAIN empty), relloc's topics carried by the fleet bridge; a number = that domain
+        "relloc_ros_domain": "{{ relloc_ros_domain | default('', true) | string | trim }}",
         "mps_pipe": os.environ.get("CUDA_MPS_PIPE_DIRECTORY", ""),
         "engines": sorted(os.path.basename(p) for p in glob.glob(os.path.expanduser("~/relloc_engines/*.engine"))),
     }

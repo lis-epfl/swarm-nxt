@@ -173,7 +173,14 @@ vio_affinity: "0-7:4-7"
 #                    $ROS_LOG_DIR/relloc (collected by drones_postflight.yml with the rest; analyze_relloc.py prints its tables).
 #   relloc_6dof      true: the 6-DoF output (full rotation) decides when a lock is withdrawn and is the primary `transform`;
 #                    false: the 4-DoF output (heading only). Both are published either way.
-#   relloc_ros_domain  the ROS domain of the datagrams between the drones' relloc (one per network; no drone number, not 0)
+#   relloc_ros_domain  where the datagrams between the drones' relloc travel. Empty (the default): in each drone's own domain,
+#                    and the fleet bridge carries them like traj_full: drone_bridge_config.yaml.j2 forwards each relloc drone's
+#                    /relloc/ctl, kf4 and kf1 topics to every other relloc drone's domain (best effort, depth 128). Nothing goes on
+#                    the radio for a topic until another drone's relloc subscribes to it: the control topic always (heartbeats
+#                    10 Hz, calibration 1 Hz), the keyframes only on request (every keyframe while it searches this drone, every
+#                    4th while it updates). A number: relloc's own ROS domain, joined by every drone's relloc, without a bridge (one
+#                    per network; no drone number, not 0). Both are rendered by drones_preflight.yml (relaunch renders only the
+#                    launch file), and every relloc drone of a flight must use the same.
 # The drones need torch, kornia and tqdm (tasks/setup-common.yml installs them; drones_command.yml --tags relloc_packages on a
 # drone set up before) and XFeat's engines, which drones_update.yml builds once per drone (relloc_engines_rebuild: true builds
 # them again, e.g. after a JetPack upgrade).
@@ -181,7 +188,7 @@ enable_relloc: false
 relloc_6dof: false
 relloc_cpus: "4-7"
 relloc_nice: 5
-relloc_ros_domain: 100
+relloc_ros_domain: ""
 relloc_engines_rebuild: false
 # The branch of perception_pkgs that drones_update.yml and host_computer.yml check out (tasks/install-perception.yml): the VIO is
 # built from it too. relloc-flight is main with relloc/ added (it merges main); main has no relloc/.

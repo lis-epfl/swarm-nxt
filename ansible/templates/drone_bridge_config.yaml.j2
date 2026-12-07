@@ -42,3 +42,24 @@ topics:
     to_domain: {{ drone_num_id }}
 {% endif %}
 {% endfor %}
+{% set relloc_on = (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool)) %}
+{% if relloc_on and (relloc_ros_domain | default('', true) | string | trim) == '' %}
+  # relloc (enable_relloc, relloc_ros_domain empty: group_vars/all): this drone's relloc topics to every other relloc drone's domain,
+  # as traj_full above. Best effort, keep last 128: a keyframe is a burst of 36 datagrams. A topic goes on the radio only while that
+  # drone's relloc subscribes to it: ctl always (heartbeats, calibration), kf4 / kf1 on request (search / update).
+{% for drone in groups['drones'] %}
+{% set peer = hostvars[drone] %}
+{% if drone != inventory_hostname and (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
+{% for t in ['ctl', 'kf4', 'kf1'] %}
+  /relloc/{{ t }}/d{{ drone_num }}:
+    type: std_msgs/msg/UInt8MultiArray
+    to_domain: {{ drone | regex_replace('\.local', '') | regex_search('[0-9]+$') }}
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 128
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endif %}
