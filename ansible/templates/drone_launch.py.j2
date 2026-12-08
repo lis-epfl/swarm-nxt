@@ -105,8 +105,16 @@ def generate_launch_description():
     # never appears costs nothing. A file the recorder cannot use stops it, so the file is
     # read back with the recorder's own parser and only then handed to it: anything that
     # goes wrong costs the override, never the bag.
+    # /tf is recorded best effort too. On 8 Dec 2026 nxt6's recorder subscribed to it
+    # reliably and, ten seconds after the start, fell behind and never caught up: from then
+    # on it got only the oldest message each publisher still held (100 back: 0.8-1 s late
+    # for swarm_tf_node, 10 s for the planner's world -> agent_<id>), a few a second, while
+    # the map builder's reliable /tf on the same drone stayed on time. A best effort
+    # subscription has no such state to fall into, and /tf stays on the drone, so nothing
+    # changes on the radio. Depth 100: about 0.7 s of swarm_tf_node's 100 + 30 Hz.
     # To see it on a drone: launch.log has one "Overriding subscription profile for
-    # /fmu/out/..." line per PX4 topic, or a line starting with "[bag]" that says why not.
+    # /fmu/out/..." line per PX4 topic and one for /tf, or a line starting with "[bag]"
+    # that says why not.
     rosbag_notes = []
     try:
         import yaml
@@ -118,6 +126,7 @@ def generate_launch_description():
             t: {"history": "keep_last", "depth": 10, "reliability": "best_effort", "durability": "volatile"}
             for t in px4_out_topics
         }
+        px4_qos["/tf"] = {"history": "keep_last", "depth": 100, "reliability": "best_effort", "durability": "volatile"}
         px4_qos_file = os.path.join(os.environ.get("ROS_LOG_DIR"), "px4_qos_overrides.yaml")
         os.makedirs(os.path.dirname(px4_qos_file), exist_ok=True)
         with open(px4_qos_file, "w") as f:
@@ -128,7 +137,7 @@ def generate_launch_description():
             raise ValueError(px4_qos_file + " reads back differently from what was written")
         rosbag_cmd += ["--qos-profile-overrides-path", px4_qos_file]
     except Exception as e:
-        rosbag_notes.append(LogInfo(msg="[bag] PX4 topics recorded without the best effort override: " + repr(e)))
+        rosbag_notes.append(LogInfo(msg="[bag] PX4 topics and /tf recorded without the best effort override: " + repr(e)))
     rosbag_start = ExecuteProcess(cmd=rosbag_cmd)
 
     # The radio, for the postflight analysis (scripts/analyze_radio.py), in radio/ of the log folder. net_dev.log: what the link

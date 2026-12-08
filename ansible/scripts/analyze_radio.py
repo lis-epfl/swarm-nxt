@@ -135,6 +135,18 @@ def read_graph(path):
         return None
 
 
+def graph_unnamed(path):
+    """Publishers and subscriptions of a graph.json whose node was not known yet: the snapshot was taken before discovery had
+    finished, and what it lists can be short of what subscribed. 0 without the file."""
+    import json
+    try:
+        with open(path) as f:
+            topics = json.load(f)["topics"]
+        return sum(1 for e in topics.values() for x in e["pub"] + e["sub"] if "_NODE_NAME_UNKNOWN_" in str(x[2]))
+    except Exception:
+        return 0
+
+
 def read_meta(drone_dir):
     """{topic: (reliable, transient local)} of the bag's metadata: what was recorded, and how its publisher offered it."""
     import yaml
@@ -271,6 +283,10 @@ def analyse(log_dir):
             "graph": read_graph(os.path.join(log_dir, "host", "radio", "graph.json"))}
     by_num = {v["num"]: k for k, v in drones.items()}
     by_num[0] = "host"
+    for who, path in [(k, os.path.join(v["dir"], "radio", "graph.json")) for k, v in flown.items()] + [("the laptop", os.path.join(log_dir, "host", "radio", "graph.json"))]:
+        if graph_unnamed(path):
+            notes.append("%s: %d publishers and subscriptions of its snapshot have no node yet (taken before discovery had finished): "
+                         "subscribers can be missing from it, and what is counted towards it can be low" % (who, graph_unnamed(path)))
     tally = {k: Tally(v["window"]) for k, v in flown.items()}
 
     entries = [dict(e, owner=k) for k, v in drones.items() for e in (v["bridge"] or [])]
@@ -484,6 +500,19 @@ def _planner_log(drone_dir, agent=None):
     return max(found, key=lambda x: os.path.getmtime(x[1])) if found else (None, None)
 
 
+def planner_run(drone_dir):
+    """(the drone's agent id, its com_latency file, the trajectories it sent, the time its recording began): what tells this run's
+    files in planner_logs/ from the others. The drone never clears that folder (/tmp/planner_logs) and its agent id follows the
+    inventory, so the folder can hold files of other ids and of earlier runs. The agent id: from the bag, the agent whose topics
+    other than traj_full the drone recorded (another drone's agent only arrives as traj_full); else from the planner log's name."""
+    ids = {int(m.group(1)) for t in read_meta(drone_dir) if (m := re.match(r"/agent_(\d+)/(.+)$", t)) and m.group(2) != "traj_full"}
+    bag_agent = next(iter(ids)) if len(ids) == 1 else None
+    log_agent, log = _planner_log(drone_dir, bag_agent)
+    agent = bag_agent if bag_agent is not None else log_agent
+    sent, start = _own_traj_sent(drone_dir, agent) if agent is not None else (None, None)
+    return agent, log, sent, start
+
+
 def trajectory_rows(log_dir):
     """Rows and notes of the trajectory table, or None when no drone of the folder has a planner log."""
     drones = {}
@@ -491,14 +520,8 @@ def trajectory_rows(log_dir):
         name = os.path.basename(os.path.normpath(d))
         if name == "host":
             continue
-        # The agent id: from the bag, the agent whose topics other than traj_full the drone recorded (another drone's agent only
-        # arrives as traj_full); else from the planner log's name.
-        ids = {int(m.group(1)) for t in read_meta(d) if (m := re.match(r"/agent_(\d+)/(.+)$", t)) and m.group(2) != "traj_full"}
-        bag_agent = next(iter(ids)) if len(ids) == 1 else None
-        log_agent, log = _planner_log(d, bag_agent)
-        agent = bag_agent if bag_agent is not None else log_agent
+        agent, log, sent, start = planner_run(d)
         if agent is not None:
-            sent, start = _own_traj_sent(d, agent)
             drones[name] = {"dir": d, "agent": agent, "log": log, "sent": sent, "start": start}
     by_agent = {v["agent"]: k for k, v in drones.items()}
     rows, notes = [], []

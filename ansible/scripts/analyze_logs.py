@@ -132,6 +132,23 @@ def analyze_drone(drone_path, offboard=None):
     # 3. Planner & Mapping Logs
     planner_dir = drone_path / "planner_logs"
     if planner_dir.exists():
+        # The drone never clears this folder (/tmp/planner_logs) and its agent id follows the inventory, so it can hold files of
+        # another id and of an earlier run (8 Dec 2026: nxt10 flew as agent 2 with its files as agent 0 still there, and the
+        # first file found was the old one). This run's file: of this drone's agent id, written after its recording began.
+        try:
+            import analyze_radio
+            agent_id, _, _, run_start = analyze_radio.planner_run(str(drone_path))
+        except Exception:
+            agent_id, run_start = None, None
+
+        def planner_file(pattern):
+            files = sorted(planner_dir.glob(pattern), key=lambda f: f.stat().st_mtime)
+            if agent_id is not None:
+                files = [f for f in files if f.name.endswith(f"_{agent_id}.csv")]
+            if run_start is not None:
+                files = [f for f in files if f.stat().st_mtime >= run_start - 1.0]
+            return files[-1] if files else None
+
         # A. Planning Pipeline
         plan_files = {
             'plan_path': 'comp_time_path_*.csv',
@@ -141,9 +158,9 @@ def analyze_drone(drone_path, offboard=None):
             'plan_total': 'comp_time_tot_wall_*.csv'
         }
         for metric, pattern in plan_files.items():
-            files = list(planner_dir.glob(pattern))
-            if files:
-                data = load_csv_array(files[0])
+            chosen = planner_file(pattern)
+            if chosen is not None:
+                data = load_csv_array(chosen)
                 if data.size > 0:
                     stats[f'{metric}_mean'] = np.mean(data)
                     stats[f'{metric}_max'] = np.max(data)
@@ -164,9 +181,9 @@ def analyze_drone(drone_path, offboard=None):
             'map_total': 'comp_time_total_*.csv'
         }
         for metric, pattern in map_files.items():
-            files = list(planner_dir.glob(pattern))
-            if files:
-                data = load_csv_array(files[0])
+            chosen = planner_file(pattern)
+            if chosen is not None:
+                data = load_csv_array(chosen)
                 if data.size > 0:
                     stats[f'{metric}_mean'] = np.mean(data)
                     stats[f'{metric}_max'] = np.max(data)
