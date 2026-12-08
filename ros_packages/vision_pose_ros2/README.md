@@ -147,6 +147,40 @@ with a FATAL line. All parameters are read once at start.
 | `vehicle_odometry_topic` | `/fmu/out/vehicle_odometry` | PX4's own position |
 | `odometry_topic`, `status_topic` | `vio/odometry`, `vio/status` | placed VIO (`nav_msgs/Odometry`, frame `world`), `swarmnxt_msgs/VisionPoseStatus` |
 
+## swarm_tf_node: the drone's /tf
+
+`swarm_tf_node` makes on the drone the `/tf` the planner's map builder reads
+(its only reader on a drone), which the laptop no longer sends (every rigid
+body at 240 Hz to every drone):
+
+- `world -> <own_frame>` from PX4's odometry (NED/FRD to z up/FLU, as the
+  planner reads PX4), at PX4's rate, once PX4's position is valid.
+- 30 times a second (`rate_hz`) PX4's latest pose on
+  `/swarm_pose/room/d<own_id>` (in the room), and with `send_vio` the same pose
+  in the drone's VIO world on `/swarm_pose/vio/d<own_id>`: PX4's pose through
+  the inverse of the VIO-to-room relation, which comes from each VIO pose and
+  PX4's pose at the same instant over the last `window_s` (heading as
+  `vision_pose_node`: mount yaw, room tilt, the IMU moved to the rigid body's
+  origin by `vio_lever_arm`).
+- `world -> <peer>` for each `relloc_peers` entry: its VIO-world pose through
+  relloc's transform for it (`<relloc_prefix><id>/transform`), then through
+  this drone's relation, while relloc publishes a position for that peer
+  (10 Hz, `lock_timeout_s`); for each `room_peers` entry: its room pose as it
+  is. Stamped with the peer's PX4 sample time.
+
+Every drone's bridge offers both topics to every other drone
+(`drone_bridge_config.yaml.j2`); one is on the radio only while a drone
+subscribes to it. The launch file picks the peers (`drone_launch.py.j2`): the
+VIO-world pose between two relloc drones, else the room pose for a drone with
+depth. The topics carry the drone's number, not its name, and only a drone's
+own two are recorded: a second subscriber on a drone is a second copy of every
+packet on the radio.
+
+Replay of the 7 Dec 2026 21:59 flight (nxt3 + nxt6, two ROS domains and
+`domain_bridge`): each drone placed the other at 30 Hz, 5.1-5.2 cm (median,
+9.0-9.3 p90) from that drone's PX4 position and 5.3-5.9 cm from its mocap;
+relloc's transforms alone grade 3.4-3.7 cm.
+
 ## Build and run
 
 ```

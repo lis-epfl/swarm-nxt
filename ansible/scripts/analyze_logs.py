@@ -511,5 +511,19 @@ def main():
     except Exception as e:
         print(f"\n[WARNING] relloc tables skipped ({type(e).__name__}: {e})")
 
+    # 8. RADIO (what each drone's link carried and what the bridged topics account for; prints nothing for logs without radio/)
+    try:
+        import analyze_radio
+        analyze_radio.print_tables(root_dir)
+    except Exception as e:
+        print(f"\n[WARNING] radio table skipped ({type(e).__name__}: {e})")
+
+    # 9. TRAJECTORIES BETWEEN DRONES (what each planner received of the others' traj_full; prints nothing without planner logs)
+    try:
+        import analyze_radio
+        analyze_radio.print_trajectory_table(root_dir)
+    except Exception as e:
+        print(f"\n[WARNING] trajectory table skipped ({type(e).__name__}: {e})")
+
 if __name__ == "__main__":
     main()

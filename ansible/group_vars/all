@@ -221,3 +221,14 @@ drone_rosbag_topics:
   # /oak_ffc_4p_driver_node/* is recorded separately by oak_compressed_recorder
   # (libmcap direct, zero-loss). See drone_launch.py.j2.
   - "/tf"
+  # The pose this drone sends to the others 30 times a second (swarm_tf_node): its own two
+  # topics only, by its number and anchored at both ends (d1 must not take d10). Never another
+  # drone's: every subscriber is one more copy of each packet on the radio, so recording an
+  # incoming pose would double it. What arrives is on /tf, as world -> <drone>.
+  - "^/swarm_pose/(room|vio)/d{{ drone_num }}$"
+  # For the radio table of the postflight analysis (scripts/analyze_radio.py), which counts a
+  # bridged topic from the recordings: the drone's health line for the laptop (a local topic,
+  # free to record), and the laptop's heartbeat (2 Hz: recording it is a second copy of 2
+  # packets a second, where the mocap's second copy for this recorder is 240).
+  - "^/drone_health$"
+  - "^/{{ host_hostname }}/latency_checker/heartbeat$"

@@ -26,6 +26,44 @@ import math
 import os
 
 
+# What the launch runs as radio_counters (below): the kernel's counters of every network interface but lo, once a second, one line
+# each: time, interface, bytes / packets / errors / drops received, the same four sent. The first line names the interface of the
+# default route. Read by scripts/analyze_radio.py after the flight.
+NET_COUNTERS = r'''
+import os, signal, sys, time
+out = sys.argv[1]
+stop = []
+for s in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, lambda *a: stop.append(1))    # the launch's stop, systemd's stop: leave within 0.2 s, cleanly
+os.makedirs(os.path.dirname(out), exist_ok=True)
+def default_route():
+    try:
+        for line in open("/proc/net/route").read().splitlines()[1:]:
+            f = line.split()
+            if f[1] == "00000000" and int(f[3], 16) & 2:
+                return f[0]
+    except Exception:
+        pass
+    return "-"
+with open(out, "a", buffering=1) as f:
+    f.write("# t iface rx_bytes rx_packets rx_errs rx_drop tx_bytes tx_packets tx_errs tx_drop | default route: %s\n" % default_route())
+    due = time.monotonic()
+    while not stop:
+        t = time.time()
+        try:
+            for line in open("/proc/net/dev").read().splitlines()[2:]:
+                name, v = line.split(":", 1)
+                v = v.split()
+                if name.strip() != "lo":
+                    f.write("%.3f %s %s %s %s %s %s %s %s %s\n" % (t, name.strip(), v[0], v[1], v[2], v[3], v[8], v[9], v[10], v[11]))
+        except Exception as e:
+            f.write("# %.3f %r\n" % (t, e))
+        due += 1.0
+        while not stop and time.monotonic() < due:
+            time.sleep(min(0.2, max(0.0, due - time.monotonic())))
+'''
+
+
 def generate_launch_description():
     hdsm_idx = {{ groups['drones'].index(inventory_hostname) }}
 
@@ -92,6 +130,21 @@ def generate_launch_description():
     except Exception as e:
         rosbag_notes.append(LogInfo(msg="[bag] PX4 topics recorded without the best effort override: " + repr(e)))
     rosbag_start = ExecuteProcess(cmd=rosbag_cmd)
+
+    # The radio, for the postflight analysis (scripts/analyze_radio.py), in radio/ of the log folder. net_dev.log: what the link
+    # really carried, from the kernel's counters once a second (NET_COUNTERS above): the bridged topics and everything else,
+    # discovery, acknowledgements, clock sync, ssh. It reads /proc/net/dev: nothing on the radio, one small write a second.
+    # bridge_config.yaml: the bridge config of this start, the list of every topic that can go over the radio from this drone.
+    # Neither can stop the launch: a counter process that dies or a copy that fails is a missing file.
+    radio_dir = os.path.join(os.environ.get("ROS_LOG_DIR"), "radio")
+    radio_counters = ExecuteProcess(cmd=["python3", "-u", "-c", NET_COUNTERS, os.path.join(radio_dir, "net_dev.log")],
+                                    name="radio_counters", output="log")
+    try:
+        import shutil
+        os.makedirs(radio_dir, exist_ok=True)
+        shutil.copyfile("{{ drone_ros_path }}/config/bridge_config.yaml", os.path.join(radio_dir, "bridge_config.yaml"))
+    except Exception as e:
+        rosbag_notes.append(LogInfo(msg="[radio] the bridge config was not copied to the logs: " + repr(e)))
 
 {% if vio_flags %}
     # ---- Onboard VIO (enable_vio / vio_nav in group_vars/all) --------------------------------
@@ -481,6 +534,51 @@ def generate_launch_description():
         respawn=True,
     )
 
+    # The /tf of the planner's map builder, its only reader on a drone, made here instead of coming from the laptop (whose /tf was
+    # every rigid body at 240 Hz sent to every drone): world -> {{ ns }} from PX4's odometry, the estimate the drone flies on, and the
+    # other drones, which the map builder needs with depth to cut them out of its point cloud (swarm_frames below). Each drone sends
+    # its pose 30 times a second, in the room (/swarm_pose/room/d<number>) and, with relloc, in its VIO world (/swarm_pose/vio/d<number>);
+    # every drone's bridge offers both to every other drone (drone_bridge_config.yaml.j2), and one is on the radio only while a drone
+    # subscribes to it here: the VIO-world pose of a relloc drone when this one runs relloc too, mapped through relloc's transform
+    # (relloc_peers), else the room pose when this drone has depth (room_peers). So these flags take effect with drones_relaunch.yml,
+    # which sends this file only. vision_pose_ros2 src/swarm_tf_node.cpp. The VIO's lever arm, mount yaw and room tilt are the
+    # calibration's, as vision_pose_node gets them. respawn: without world -> {{ ns }} the map builder publishes no map, and nothing
+    # is planned.
+{% set own_relloc = (enable_relloc | default(false) | bool) and vio_flags %}
+{% set relloc_peers = [] %}
+{% set room_peers = [] %}
+{% for drone in groups['drones'] if drone != inventory_hostname %}
+{% set peer = hostvars[drone] %}
+{% if own_relloc and (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
+{% set _ = relloc_peers.append(drone | regex_replace('\\.local', '')) %}
+{% elif enable_depth | default(false) | bool %}
+{% set _ = room_peers.append(drone | regex_replace('\\.local', '')) %}
+{% endif %}
+{% endfor %}
+    swarm_tf_params = {"own_frame": "{{ ns }}", "own_id": {{ drone_num | int }}, "world_frame": "world", "rate_hz": 30.0,
+                       "send_vio": {{ 'True' if own_relloc else 'False' }}, "relloc_prefix": "/{{ ns }}/relloc/peer"}
+{% if vio_flags %}
+    swarm_tf_params.update({"vio_lever_arm": vio_lever_arm, "room_tilt_deg": vio_room_tilt,
+                            "mount_yaw_deg": float(vio_mount["mount_yaw_deg"]) if vio_mount else 0.0})
+{% endif %}
+{% if relloc_peers %}
+    swarm_tf_params.update({"relloc_peers": {{ relloc_peers | to_json }},
+                            "relloc_peer_ids": {{ relloc_peers | map('regex_search', '[0-9]+$') | map('int') | list | to_json }}})
+{% endif %}
+{% if room_peers %}
+    swarm_tf_params.update({"room_peers": {{ room_peers | to_json }},
+                            "room_peer_ids": {{ room_peers | map('regex_search', '[0-9]+$') | map('int') | list | to_json }}})
+{% endif %}
+    swarm_tf = Node(
+        package="vision_pose_ros2",
+        executable="swarm_tf_node",
+        name="swarm_tf",
+        parameters=[swarm_tf_params],
+        output="log",
+        respawn=True,
+        respawn_delay=1.0,
+    )
+
     latency_checker = Node(
         package="latency_checker_ros2",
         executable="latency_checker_node",
@@ -761,7 +859,9 @@ def generate_launch_description():
         [
             bridge_node,
             rosbag_start,
+            radio_counters,
             vision_pose,
+            swarm_tf,
             latency_checker,
             safety_checker,
             drone_state_manager,

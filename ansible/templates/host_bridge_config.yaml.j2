@@ -1,6 +1,7 @@
 name: host_domain_bridge
 
 from_domain: 0
+# No /tf: each drone makes its own (swarm_tf_node, vision_pose_ros2: drone_launch.py.j2)
 topics:
 {% for drone in groups['drones'] %}
 {% set num = drone | regex_replace('\\.local', '') | regex_search('[0-9]+$') %}
@@ -19,9 +20,6 @@ topics:
     to_domain: {{ num }}
   /nxt{{ num }}/kill:
     type: swarmnxt_msgs/msg/Trigger
-    to_domain: {{ num }}
-  /tf:
-    type: tf2_msgs/msg/TFMessage
     to_domain: {{ num }}
   /nxt{{ num }}/goals:
     type: nav_msgs/msg/Goals

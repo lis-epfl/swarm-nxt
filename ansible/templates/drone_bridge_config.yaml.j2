@@ -63,3 +63,20 @@ topics:
 {% endif %}
 {% endfor %}
 {% endif %}
+  # swarm_tf_node (vision_pose_ros2): this drone's pose, 30 Hz, offered to every other drone, in the room (/swarm_pose/room/d<number>)
+  # and in this drone's VIO world (/swarm_pose/vio/d<number>, published with relloc). One is on the radio only while that drone's
+  # swarm_tf_node subscribes to it (drone_launch.py.j2: the VIO-world pose between two relloc drones, else the room pose for a drone
+  # with depth), so the entries do not follow the flags and a flag changed with drones_relaunch.yml needs no new bridge config.
+  # Best effort, keep last 5.
+{% for drone in groups['drones'] if drone != inventory_hostname %}
+{% for t in ['room', 'vio'] %}
+  /swarm_pose/{{ t }}/d{{ drone_num }}:
+    type: geometry_msgs/msg/TransformStamped
+    to_domain: {{ drone | regex_replace('\\.local', '') | regex_search('[0-9]+$') }}
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 5
+{% endfor %}
+{% endfor %}

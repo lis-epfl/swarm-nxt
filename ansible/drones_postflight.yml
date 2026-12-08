@@ -31,11 +31,46 @@
         dest: "{{ host_base_path }}/consolidated_logs/latest"
         state: link
 
+    # For the radio table of the analysis (scripts/analyze_radio.py): the bridge config the laptop runs with (what it sends to
+    # the drones) and what subscribes to what on the laptop right now (scripts/ros_graph.py): a drone's topic is on the radio
+    # only while something here subscribes to it, RViz for example, once per subscribing program. Taken first, while the
+    # drones' stacks still run. It never fails the collection: without these files the table says what it could not count.
+    - name: Note the laptop's bridge config and subscriptions
+      ansible.builtin.shell: |
+        mkdir -p "{{ run_dir }}/host/radio"
+        cp "{{ host_ros_path }}/config/bridge_config.yaml" "{{ run_dir }}/host/radio/bridge_config.yaml"
+        source /opt/ros/humble/setup.bash
+        export ROS_DOMAIN_ID=0
+        timeout -k 2 20 python3 "{{ playbook_dir }}/scripts/ros_graph.py" "{{ run_dir }}/host/radio/graph.json"
+        true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
 - name: Collect logs from drones into timestamped run folder
   hosts: drones
   remote_user: lis
   gather_facts: true
   tasks:
+    # 0. What subscribes to what on the drone, while its stack still runs (scripts/ros_graph.py, run from here: nothing to
+    #    install). Every program that subscribes to a topic coming over the radio gets its own copy of each packet, the
+    #    recorder included, and scripts/analyze_radio.py counts the radio traffic with it. Written into the flight's log
+    #    folder, so step 3 collects it. About 5 s; it never holds up or fails the collection.
+    - name: Note the drone's subscriptions
+      ansible.builtin.shell: |
+        source /opt/ros/humble/setup.bash
+        export ROS_DOMAIN_ID={{ drone_num }}
+        mkdir -p {{ drone_base_path }}/logs/latest/radio
+        timeout -k 2 20 python3 - {{ drone_base_path }}/logs/latest/radio/graph.json <<'ROS_GRAPH_PY'
+        {{ lookup('file', playbook_dir ~ '/scripts/ros_graph.py') }}
+        ROS_GRAPH_PY
+        true
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
     # 1. Stop the nodes to ensure files are closed and stats written
     - name: Stop ROS packages to flush logs
       ansible.builtin.systemd:
