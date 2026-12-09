@@ -161,7 +161,7 @@ vio_heading_trim: false
 # p50 110 instead of 118 ms and at most 153 instead of 210 ms (PX4 drops a pose older than
 # about 190 ms). PX4's own position error was unchanged.
 vio_affinity: "0-7:4-7"
-# vio_update_deadline_s, vio_rt_priority, planner_cpu: three settings that keep the VIO's poses under the age PX4 accepts (about
+# vio_update_deadline_s, vio_rt_priority, planner_cpu, vio_aux_rt: settings that keep the VIO's poses under the age PX4 accepts (about
 # 190 ms; EKF2_DELAY_MAX is 200 ms). In the flights of 8 Dec 2026, 0.2 to 11 % of a drone's poses were older, up to 15 in a row.
 # Each setting removes one cause:
 #   vio_update_deadline_s  The estimator makes a filter step every 4 image sets and applies it in 4 parts, one per image set; the
@@ -182,15 +182,26 @@ vio_affinity: "0-7:4-7"
 #                 second list (4-7), at normal priority: with the planner's thread on one of them that thread waited up to 82 ms
 #                 for the CPU, and poses were 270-390 ms old even with the two settings above. CPU0 has the PX4 agent and CPU1
 #                 PX4's serial interrupt, so 2 or 3. Empty: wherever it starts.
+#   vio_aux_rt    true: the estimator's helper threads (image decoding and the like, 16 of its 60 threads) stay in the real-time
+#                 class the estimator is started in (vio_rt_priority) and may use every CPU of vio_affinity's second list
+#                 (OV_AUX_RT=1: the estimator of perception_pkgs 87b670b, 9 Dec 2026, or later; an older one ignores it). Otherwise
+#                 they put themselves in the normal class, each decoding thread on one CPU, and whatever has that CPU holds the
+#                 whole image set up: in the scheduler traces of 9 Dec 2026 a helper had waited for its CPU in every image set
+#                 that took over 40 ms (14-15 ms at the median), behind real-time programs and behind the kernel's memory
+#                 reclaim. relloc_rt_priority (below) needs it when relloc shares those CPUs.
 # Measured on nxt2 with the flight of 8 Dec 10:24 (nxt6) replayed through the whole stack and a flight's real-time load beside
 # it, pose age median / worst and the share over 190 ms: as on main until then 96-128 / 277-483 ms and 1.1-3.1 % (the flight
 # itself: 131 / 293 ms, 3.1 %); with the three settings 84-86 / 111-152 ms and none (17 replays), and 84 / 122-140 ms with two
 # more CPU-bound programs running. With the depth estimation running too (enable_depth, the F7 node of 8 Dec 2026): without
 # them the estimator fell seconds behind (pose age 2.8 s at the median, 93 % over 190 ms); with them 87-90 / 120-161 ms and
 # none over 190 ms (7 replays).
+# vio_aux_rt (9 Dec 2026, same replay, depth and relloc running): the estimator's time per image set 20.2-20.4 ms instead of
+# 23.6-23.8 (99th percentile 26 instead of 35 ms), 0-3 of the flight's 2891 image sets over 33 ms instead of 45-69; pose age
+# 84-87 / 124-165 ms, none over 190 ms (7 replays, 6 of them with relloc_rt_priority as well).
 vio_update_deadline_s: 0.12
 vio_rt_priority: 40
 planner_cpu: 3
+vio_aux_rt: true
 
 # relloc: the relative localization between drones (perception_pkgs branch relloc-flight, relloc/README.md). Each drone that runs
 # it estimates where every other relloc drone's VIO world lies in its own, from their camera keyframes, and publishes it under
@@ -198,9 +209,31 @@ planner_cpu: 3
 # (e.g. nxt3.local enable_vio=true enable_relloc=true); it needs the onboard VIO (enable_vio or vio_nav) on that drone, and is
 # useful on two drones or more. It takes effect at the next drones_preflight.yml (the start script starts the CUDA MPS server
 # that the VIO, relloc and depth then share); drones_relaunch.yml renders only the launch file.
-#   enable_relloc    relloc starts after the estimator, on relloc_cpus at nice relloc_nice, below the VIO on the GPU (MPS client
+#   enable_relloc    relloc starts after the estimator, on relloc_cpus (below), below the VIO on the GPU (MPS client
 #                    priority 1; the VIO and depth keep 0 and get 1, see drone_launch.py.j2). It writes its log to
 #                    $ROS_LOG_DIR/relloc (collected by drones_postflight.yml with the rest; analyze_relloc.py prints its tables).
+#   relloc_cpus, relloc_rt_priority, relloc_nice   relloc's CPUs, and its scheduling: the real-time class SCHED_RR at
+#                    relloc_rt_priority (chrt -r on its start: the node, its image-stage helper and its solver process), or with
+#                    0 the normal class at nice relloc_nice. relloc's node is some 15 threads that wake each other about 4,000
+#                    times a second (GPU waits, hand-overs between its stages). In the normal class a woken thread that lands
+#                    behind a real-time program stays there until the kernel's balancer moves it: at nice 5 on CPUs 4-7, as it
+#                    flew until 9 Dec 2026, its threads waited for a CPU 1.5 to 3 times as long as they ran once the depth
+#                    estimation ran too, and it made 3.25 keyframes a second instead of 4 (2.4-2.5 while it searched two drones,
+#                    their keyframes answered after 0.47-0.50 s). The GPU was not what held it (its keyframe's GPU step: 54 ms
+#                    alone, 59-61 ms beside depth). A real-time thread is moved to a free CPU at once: at priority 5, below the
+#                    estimator's 40 and the controller's 50, with depth running: 4.00 keyframes a second, and 3.95-3.97 with
+#                    every keyframe of two searched drones answered, after 0.20-0.23 s (own image to transform 459-479 ms
+#                    instead of 691, and 554-603 instead of 844-874 while searching; with the planner on the depth clouds as
+#                    well 3.98-4.00 and 3.88-3.90); depth then gives 11.7 clouds a second instead of 13.2 (8.3 instead of 12.2
+#                    while relloc searches). nxt2, the flight of 8 Dec 10:24 replayed through the whole stack, over 30
+#                    replays; relloc's code unchanged; no real flight with it yet. What it costs the normal-class programs:
+#                    with depth and the planner on its clouds the bag recorder missed 2-7 controller commands in a row in 4 of
+#                    7 replays (the controller's own log has them 10 ms apart).
+#                    Which CPUs: 0-3, away from the estimator's image decoding (vio_affinity's second list). On 4-7 it needs
+#                    vio_aux_rt: without it relloc runs BEFORE the estimator's decoding threads there (29 % of the image sets
+#                    over 33 ms in the one replay that tried it); with it 4-7 measured the same as 0-3. On 0-3 without
+#                    vio_aux_rt the estimator loses a little (24.0-24.8 instead of 23.6-23.8 ms per image set, 2-24 instead of
+#                    1-3 sets of a flight over 40 ms).
 #   relloc_6dof      true: the 6-DoF output (full rotation) decides when a lock is withdrawn and is the primary `transform`;
 #                    false: the 4-DoF output (heading only). Both are published either way.
 #   relloc_ros_domain  where the datagrams between the drones' relloc travel. Empty (the default): in each drone's own domain,
@@ -216,7 +249,8 @@ planner_cpu: 3
 # them again, e.g. after a JetPack upgrade).
 enable_relloc: false
 relloc_6dof: false
-relloc_cpus: "4-7"
+relloc_cpus: "0-3"
+relloc_rt_priority: 5
 relloc_nice: 5
 relloc_ros_domain: ""
 relloc_engines_rebuild: false

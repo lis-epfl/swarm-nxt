@@ -197,6 +197,7 @@ def generate_launch_description():
         "vio_fallback_dist_m": {{ vio_fallback_dist_m | default(0.15) | float }},
         "vio_affinity": "{{ vio_affinity | default('') }}",
         "vio_rt_priority": {{ vio_rt_priority | default(0) | int }},
+        "vio_aux_rt": {{ 'True' if (vio_aux_rt | default(false) | bool) else 'False' }},
         "vio_update_deadline_s": "{{ vio_update_deadline_s | default('') }}",
         "folder": os.path.realpath(vio_dir),
     }
@@ -325,6 +326,10 @@ def generate_launch_description():
                     vio_env["OV_SPREAD_DL_S"] = _dl
                 else:
                     vio_run["vio_update_deadline_ignored"] = "not seconds between 0.05 and 0.5, campaign.env's kept"
+            # vio_aux_rt (group_vars/all): the estimator's helper threads keep its real-time class
+            # (vio_rt_priority) instead of going to the normal class on one CPU each.
+            if vio_run["vio_aux_rt"]:
+                vio_env["OV_AUX_RT"] = "1"
             # The estimator takes a prior it cannot read as "not set" and says nothing, and
             # exits on lens terms it cannot read.
             bad = [k for k in ("OV_PRIOR_DT_SIG", "OV_PRIOR_EXTR_Q_SIG", "OV_PRIOR_EXTR_T_SIG",
@@ -490,7 +495,8 @@ def generate_launch_description():
     # per drone at 1 Hz (10 MB at 4 Hz). It needs a perception_pkgs with relloc/live/dump.py (drones_update.yml): an older relloc
     # ignores the RX dump and writes the TX dump from its sender thread.
     # run_relloc.sh starts it below the VIO on the GPU (MPS client priority 1; the start script started the
-    # MPS server) and on relloc_cpus at nice relloc_nice. Like the estimator, nothing here may stop the launch: a relloc that cannot
+    # MPS server) and on relloc_cpus, in the real-time class at relloc_rt_priority (below the estimator's and the controller's
+    # priorities) or, with 0, at nice relloc_nice. Like the estimator, nothing here may stop the launch: a relloc that cannot
     # start costs relloc, and the launch log says why ("[relloc]"); relloc/run.json keeps what was asked and what was done.
     import glob
     relloc_log = os.path.join(os.environ.get("ROS_LOG_DIR"), "relloc")
@@ -500,6 +506,7 @@ def generate_launch_description():
         "relloc_6dof": {{ 'True' if (relloc_6dof | default(false) | bool) else 'False' }},
         "relloc_cpus": "{{ relloc_cpus | default('4-7') }}",
         "relloc_nice": {{ relloc_nice | default(5) | int }},
+        "relloc_rt_priority": {{ relloc_rt_priority | default(0) | int }},
         # "" = this drone's own domain (RELLOC_ROS_DOMAIN empty), relloc's topics carried by the fleet bridge; a number = that domain
         "relloc_ros_domain": "{{ relloc_ros_domain | default('', true) | string | trim }}",
         "mps_pipe": os.environ.get("CUDA_MPS_PIPE_DIRECTORY", ""),
@@ -529,11 +536,12 @@ def generate_launch_description():
             "RELLOC_CPUS": relloc_run["relloc_cpus"], "RELLOC_NICE": str(relloc_run["relloc_nice"]),
             "RELLOC_TX_DUMP": os.path.join(relloc_log, "tx_dump.pkl"), "RELLOC_RX_DUMP": os.path.join(relloc_log, "rx_dump.pkl"),
         }
+        _rrt = relloc_run["relloc_rt_priority"]
         vio_actions.append(ExecuteProcess(
             cmd=["bash", relloc_sh],
             name="relloc",
             # as the estimator: without the display of the desktop session that the service inherits
-            prefix="env -u DISPLAY -u XAUTHORITY",
+            prefix=("chrt -r %d " % _rrt if 1 <= _rrt <= 98 else "") + "env -u DISPLAY -u XAUTHORITY",
             additional_env=relloc_run["env"],
             output="log",
         ))
