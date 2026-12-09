@@ -64,6 +64,22 @@ with open(out, "a", buffering=1) as f:
 '''
 
 
+# What the launch runs as planner_cpu (below): the planner's optimisation thread on the CPU given as $1. The thread makes itself
+# SCHED_FIFO 99 when the planner starts, which is how it is found; the planner's other threads are left where they are.
+PIN_PLANNER = r'''
+for i in $(seq 240); do
+  p=$(pgrep -x agent_node | head -n 1)
+  t=$([ -n "$p" ] && ps -L -o tid=,rtprio= -p "$p" | awk '$2 == 99 {print $1; exit}')
+  if [ -n "$t" ]; then
+    taskset -p -c "$1" "$t" > /dev/null && echo "[planner_cpu] optimisation thread $t of agent_node $p is on CPU $1"
+    exit 0
+  fi
+  sleep 0.5
+done
+echo "[planner_cpu] no FIFO-99 thread in agent_node after 120 s: the planner's optimisation stays on the CPU it started on"
+'''
+
+
 def generate_launch_description():
     hdsm_idx = {{ groups['drones'].index(inventory_hostname) }}
 
@@ -180,6 +196,8 @@ def generate_launch_description():
         "vio_heading_trim": {{ 'True' if (vio_heading_trim | default(false) | bool) else 'False' }},
         "vio_fallback_dist_m": {{ vio_fallback_dist_m | default(0.15) | float }},
         "vio_affinity": "{{ vio_affinity | default('') }}",
+        "vio_rt_priority": {{ vio_rt_priority | default(0) | int }},
+        "vio_update_deadline_s": "{{ vio_update_deadline_s | default('') }}",
         "folder": os.path.realpath(vio_dir),
     }
 
@@ -299,6 +317,14 @@ def generate_launch_description():
                     vio_env["OV_AFFINITY"] = _aff
                 else:
                     vio_run["vio_affinity_ignored"] = "not '<cpus>:<cpus>', campaign.env's kept"
+            # vio_update_deadline_s (group_vars/all): how old a part of a filter step may get before
+            # the estimator catches up on it, instead of campaign.env's OV_SPREAD_DL_S.
+            _dl = vio_run["vio_update_deadline_s"]
+            if _dl:
+                if _is_number(_dl) and 0.05 <= float(_dl) <= 0.5:
+                    vio_env["OV_SPREAD_DL_S"] = _dl
+                else:
+                    vio_run["vio_update_deadline_ignored"] = "not seconds between 0.05 and 0.5, campaign.env's kept"
             # The estimator takes a prior it cannot read as "not set" and says nothing, and
             # exits on lens terms it cannot read.
             bad = [k for k in ("OV_PRIOR_DT_SIG", "OV_PRIOR_EXTR_Q_SIG", "OV_PRIOR_EXTR_T_SIG",
@@ -372,7 +398,11 @@ def generate_launch_description():
 
         # In its own namespace, outside what the bag records: a recorder subscribed to the
         # estimator's feature clouds or track images would make it compute them.
-        # No chrt: the estimator pins and schedules its own threads (OV_AFFINITY in campaign.env).
+        # vio_rt_priority (group_vars/all): the estimator under SCHED_RR at that priority, below the
+        # FIFO 50 of the controller's programs. Its image-decoding threads put themselves back to
+        # normal priority, each on its own CPU of OV_AFFINITY's second list.
+        _rt = vio_run["vio_rt_priority"]
+        _chrt = "chrt -r %d " % _rt if 1 <= _rt <= 98 else ""
         vio_actions.append(Node(
             package="ov_msckf",
             executable="run_online_msckf",
@@ -381,7 +411,7 @@ def generate_launch_description():
             # on a drone): with it the estimator's image decoding gets the software graphics
             # library instead of NVIDIA's ("NvBufSurfaceMapEglImage failed") and the estimator
             # crashes at the first images. Started over ssh there is no DISPLAY, and it runs.
-            prefix="env -u DISPLAY -u XAUTHORITY",
+            prefix=_chrt + "env -u DISPLAY -u XAUTHORITY",
             arguments=[os.path.join(vio_dir, "estimator_flight.yaml"),
                        os.path.join(vio_log, "estimate.tum")],
             # ROS parameters override estimator_flight.yaml, which names no topics as deployed.
@@ -722,6 +752,14 @@ def generate_launch_description():
         }.items(),
     )
 
+    # planner_cpu (group_vars/all): the CPU of the planner's optimisation thread. Nothing here can stop the launch: without
+    # it the thread stays on the CPU it started on.
+    planner_cpu = "{{ planner_cpu | default('') }}"
+    planner_pin = []
+    if planner_cpu.isdigit():
+        planner_pin.append(ExecuteProcess(cmd=["bash", "-c", PIN_PLANNER, "planner_cpu", planner_cpu],
+                                          name="planner_cpu", output="log"))
+
     extra_nodes = []
 
 {# The onboard VIO needs the camera driver too (the estimator reads its four compressed
@@ -878,5 +916,5 @@ def generate_launch_description():
             command_converter_node,
             trajectory_converter_node,
             multi_agent_planner_include,
-        ] + rosbag_notes + extra_nodes
+        ] + planner_pin + rosbag_notes + extra_nodes
     )
