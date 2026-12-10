@@ -61,7 +61,17 @@ optitrack_server_address: "192.168.194.3"
 # (4e25888; they got -1, which with free_threshold -1 published them FREE before any camera had seen them) and copies the
 # rest row by row; the planner builds its republished grid (/agent_N/voxel_grid_{occ,free,unk}) in one pass over the grid
 # (5b90b0e; the same clouds, 1.0 -> 0.7 ms a map on 20-cm grids).
-planner_version: 5b90b0edd5d0cd404a804108684e7398a0b83034
+# 391a83f..f581055 (11 Dec 2026), code (drones_update.yml), the map builder: the planner's grid (classify, unknown margin,
+# inflation, potential field) as separable passes, the same grid voxel for voxel (9e8cb4b); a point-counting race fixed
+# (391a83f); the rays without a list of points per ray and with less work per step, the same voxels, 2-2.25x faster
+# (98d935b, f581055); the free space by projection available but not used (010c171, free_space_method 'projective');
+# map_threads, rays_threads.
+# 9af8fed (11 Dec 2026), settings (omninxt_planner.launch.py): 10-cm maps (voxel_size 0.1, min_points_per_voxel 2), the free
+# space by the rays on 4 threads, the rest of the map builder on 2; with enable_depth only (without depth the map builder takes
+# the environment grid's voxel size, as before). Bench replay of the 8 Dec flight against 5b90b0e on 20-cm maps (medians):
+# map builder 34 -> 50 ms a cloud, planner 6.6 -> 7.6 ms an iteration, VIO pose latency 21.8 -> 22.5 ms, depth 11.6 -> 11.1
+# clouds/s, idle CPU 1.45 -> 0.80 cores; the MPC's 100-Hz cycle late (> 15 ms) once in 2 of 3 runs; the same maps.
+planner_version: 9af8fed30201887edb9ca5c44db9306b53749e76
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
