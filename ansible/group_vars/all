@@ -57,7 +57,11 @@ optitrack_server_address: "192.168.194.3"
 # undefined: the planner crashed once in a 10-cm bench run). Settings: the DMP tube 1.0 m instead of 1.5 (21b5bb8) and
 # n_it_decomp 84 instead of 42 (6cf171e: the polyhedra on 10-cm maps as large as on 20-cm maps with 42; on today's 20-cm
 # maps they may now grow twice as large). Bench replay, 20-cm maps, tube + A*: path search 90th percentile 4.9 -> 1.8 ms.
-planner_version: 6cf171ed339c4be53f727c027e59cff9750dc247
+# 5b90b0e (10 Dec 2026), code (drones_update.yml): the map builder's moving window keeps the voxels that enter it unknown
+# (4e25888; they got -1, which with free_threshold -1 published them FREE before any camera had seen them) and copies the
+# rest row by row; the planner builds its republished grid (/agent_N/voxel_grid_{occ,free,unk}) in one pass over the grid
+# (5b90b0e; the same clouds, 1.0 -> 0.7 ms a map on 20-cm grids).
+planner_version: 5b90b0edd5d0cd404a804108684e7398a0b83034
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
