@@ -71,7 +71,14 @@ optitrack_server_address: "192.168.194.3"
 # the environment grid's voxel size, as before). Bench replay of the 8 Dec flight against 5b90b0e on 20-cm maps (medians):
 # map builder 34 -> 50 ms a cloud, planner 6.6 -> 7.6 ms an iteration, VIO pose latency 21.8 -> 22.5 ms, depth 11.6 -> 11.1
 # clouds/s, idle CPU 1.45 -> 0.80 cores; the MPC's 100-Hz cycle late (> 15 ms) once in 2 of 3 runs; the same maps.
-planner_version: 9af8fed30201887edb9ca5c44db9306b53749e76
+# a56fb7d (11 Dec 2026), code (drones_update.yml), the map builder: the same maps voxel for voxel with less work a cloud. The
+# rays' walk leaves out the tests that cannot fire before its last steps and finds each ray's camera with a cheaper test first;
+# the cloud, the point counters and the stop grid stay in buffers kept from cloud to cloud; the merge runs on NEON; the planner's
+# grid is written straight into its message (the projective free space, not used: 10.1 -> 8.1 ms a cloud alone). Bench replay of
+# the 8 Dec flight against 9af8fed (3 rounds, ~5,000 clouds each, medians): map builder 49.3 -> 37.9 ms a cloud (free space
+# 28.6 -> 20.2), its grid out 105 -> 73 ms after the cloud, 0.64 -> 0.50 cores; VIO, estimator, MPC, planner, depth and relloc
+# unchanged. Goes with the planner's 16 MB of shared memory in drone_launch.py.j2 (drones_preflight.yml).
+planner_version: a56fb7d4fa2619cc41f657500d46c6c8e124a0d1
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the

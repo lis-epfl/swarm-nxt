@@ -760,6 +760,47 @@ def generate_launch_description():
         }.items(),
     )
 
+    # 16 MB of shared memory for the planner's two programs (map builder, agent_node), as for the camera driver below: a 10-cm grid
+    # is 400 KB, the ROS middleware's default 512 kB for a process holds one at a time, and the planner's Fast DDS event thread
+    # (real time, FIFO 50) then woke ~3,300 times a second instead of ~250, preempting the map builder. Bench (nxt2, 11 Dec 2026,
+    # 8 Dec replay, 3 + 3 runs): those wake-ups 3,266 -> 245 /s, agent_node 0.38 -> 0.28 cores, map builder 38.2 -> 34.3 ms a cloud,
+    # idle 0.92 -> 1.06 cores, VIO, estimator, MPC unchanged. The variable is set for this group only; a profile that cannot be
+    # written costs the buffer, not the planner.
+    planner_profile = os.path.join(os.environ.get("ROS_LOG_DIR") or "/tmp", "fastdds_planner.xml")
+    try:
+        os.makedirs(os.path.dirname(planner_profile), exist_ok=True)
+        with open(planner_profile, "w") as f:
+            f.write("""<?xml version="1.0" encoding="UTF-8" ?>
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_big</transport_id>
+      <type>SHM</type>
+      <segment_size>16777216</segment_size>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>udp4</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="default_participant" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>shm_big</transport_id>
+        <transport_id>udp4</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>
+""")
+        multi_agent_planner_include = GroupAction([
+            SetEnvironmentVariable("FASTRTPS_DEFAULT_PROFILES_FILE", planner_profile),
+            multi_agent_planner_include,
+        ])
+    except OSError:
+        pass
+
     # planner_cpu (group_vars/all): the CPU of the planner's optimisation thread. Nothing here can stop the launch: without
     # it the thread stays on the CPU it started on.
     planner_cpu = "{{ planner_cpu | default('') }}"
