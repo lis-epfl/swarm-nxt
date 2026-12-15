@@ -78,7 +78,16 @@ optitrack_server_address: "192.168.194.3"
 # the 8 Dec flight against 9af8fed (3 rounds, ~5,000 clouds each, medians): map builder 49.3 -> 37.9 ms a cloud (free space
 # 28.6 -> 20.2), its grid out 105 -> 73 ms after the cloud, 0.64 -> 0.50 cores; VIO, estimator, MPC, planner, depth and relloc
 # unchanged. Goes with the planner's 16 MB of shared memory in drone_launch.py.j2 (drones_preflight.yml).
-planner_version: a56fb7d4fa2619cc41f657500d46c6c8e124a0d1
+# b8c8136 (15 Dec 2026), code (drones_update.yml), the safe corridor (12 commits on a56fb7d): seeds only in free voxels,
+# compared as voxels; both decomposition routines' sloped faces corrected (no polyhedron holds part of a non-free voxel);
+# the corridor keeps 0.4 m from the map window's border (corridor_border); the reference follows the path only as far as
+# the corridor holds it; the agent's voxel grown first when no kept polyhedron holds it, with room for it after a restart;
+# a polyhedron leaving out its seed point grown again keeping that voxel; no polyhedron without overlapping space; the
+# polyhedra joining the kept ones kept; the polyhedra of the flown trajectory kept after a failed solve or a late step;
+# the map builder's unknown margin as the inflation's ball, not a cube. Simulated on nxt2 (one agent, 50 rooms at the
+# inflation limit, 10-cm maps): a56fb7d 36 goals / 10 stuck; the bench build of these changes (with two more left out here)
+# 44 / 0, no corridor gap, no polyhedron within 0.2 m of a true obstacle; this build compiled on nxt2, not flown yet.
+planner_version: b8c8136a9bc4452ceb011800e437379aa4e2eac5
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
