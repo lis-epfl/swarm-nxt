@@ -610,7 +610,7 @@ footer {
     display: grid;
     gap: 12px;
 }
-#swarm-map { width: 100%; max-height: 460px; display: block; }
+#swarm-map { width: 100%; height: auto; display: block; }   /* drawn at its own pixel width: one scale for x and y */
 .map-bg { fill: var(--bg-color); }
 .map-grid { stroke: var(--border-color); stroke-width: 1; }
 .map-axis { stroke: var(--color-neutral-hover); stroke-width: 1.5; }
@@ -635,3 +635,11 @@ footer {
 .lg-room { border-color: #60a5fa; border-top-style: dashed; border-top-width: 2px; }
 .lg-none { border-color: var(--color-red); border-top-style: dotted; border-top-width: 2px; opacity: 0.7; }
 .swarm-note { font-size: 0.85em; color: var(--text-secondary); }
+.map-limits { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 0.9em; color: var(--text-secondary); }
+.map-limits input { width: 4.6em; padding: 4px 6px; background: var(--bg-color); color: var(--text-primary);
+                    border: 1px solid var(--border-color); border-radius: 6px; font-family: inherit; font-variant-numeric: tabular-nums; }
+.map-limits-axis { font-weight: 600; color: var(--text-primary); margin-left: 6px; }
+.map-limits-axis:first-child { margin-left: 0; }
+.map-fit { margin-left: auto; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border-color); background: var(--color-neutral);
+           color: var(--text-primary); cursor: pointer; font-size: 0.95em; }
+.map-fit:hover { background: var(--color-neutral-hover); }

@@ -59,7 +59,11 @@ def generate_launch_description():
             {"port": 8080},
             {"peers_file": "{{ host_ros_path }}/config/peer_list.yaml"},
             {"hdsm_mapping_file": "{{ host_ros_path }}/config/hdsm_planner_map.yaml"},
-            {"hostname": "{{ host_hostname }}"}
+            {"hostname": "{{ host_hostname }}"},
+            # the swarm map's default view, [min, max] metres per axis (group_vars/all gui_map_x_limits / gui_map_y_limits;
+            # unset: fitted to the drones); a page can override them with its own fields
+            {"map_x_limits": {{ (gui_map_x_limits | default([0.0, 0.0])) | map('float') | list | to_json }}},
+            {"map_y_limits": {{ (gui_map_y_limits | default([0.0, 0.0])) | map('float') | list | to_json }}}
         ]
     )
 

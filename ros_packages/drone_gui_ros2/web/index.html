@@ -86,6 +86,18 @@
         <section class="swarm-map">
             <h2>Swarm Map</h2>
             <div class="swarm-map-card">
+                <div class="map-limits" title="The part of the room shown, in metres; an empty pair fits the drones. Both axes keep one scale.">
+                    <span class="map-limits-axis">x</span>
+                    <input type="number" step="0.5" id="map-x-min" placeholder="auto" aria-label="x minimum (m)">
+                    <span>to</span>
+                    <input type="number" step="0.5" id="map-x-max" placeholder="auto" aria-label="x maximum (m)">
+                    <span class="map-limits-axis">y</span>
+                    <input type="number" step="0.5" id="map-y-min" placeholder="auto" aria-label="y minimum (m)">
+                    <span>to</span>
+                    <input type="number" step="0.5" id="map-y-max" placeholder="auto" aria-label="y maximum (m)">
+                    <span>m</span>
+                    <button type="button" class="map-fit" id="map-fit" title="Clear these fields: back to the GUI's default view (map_x_limits / map_y_limits), else fitted to the drones">Reset</button>
+                </div>
                 <svg id="swarm-map" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet" role="img"
                      aria-label="The drones on a 1-m grid of the room, and how each pair is placed for the planners"></svg>
                 <ul class="swarm-legend">
@@ -95,7 +107,7 @@
                     <li><span class="lg lg-room"></span>same frame (both on mocap)</li>
                     <li><span class="lg lg-none"></span>no common frame</li>
                 </ul>
-                <p class="swarm-note">Positions as the drones fly (PX4's, in the room), 1-m grid. Green or blue: the two planners avoid each
+                <p class="swarm-note">Positions as the drones fly (PX4's, in the room); the grid's spacing is under the map. Green or blue: the two planners avoid each
                     other's trajectories; amber: only the drone whose relloc holds the other does. Any other pair sees each other only in
                     the depth maps, as obstacles.</p>
             </div>

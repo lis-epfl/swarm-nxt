@@ -88,6 +88,10 @@ class DroneGUINode(Node):
         # --- Using 'hostname' as per your provided file ---
         self.declare_parameter("hostname", "host")
         self.declare_parameter("roaming_threshold", 0.5)
+        # the swarm map's default view [min, max] in metres per axis (host_launch.py.j2); [] or min >= max: fit the drones.
+        # A page can override them (its own fields, kept in that browser).
+        self.declare_parameter("map_x_limits", [0.0, 0.0])
+        self.declare_parameter("map_y_limits", [0.0, 0.0])
 
         # Get parameter values
         self.port = self.get_parameter("port").get_parameter_value().integer_value
@@ -158,8 +162,17 @@ class DroneGUINode(Node):
         try:
             sid = request.sid
             self.socketio.emit('roaming_status', {'active': self.roaming_active}, to=sid)
+            self.socketio.emit('map_config', self.map_config(), to=sid)
         except Exception as e:
             self.get_logger().warn(f"Error handling GUI connect: {e}")
+
+    def map_config(self):
+        # the swarm map's default limits: None for an axis fitted to the drones
+        out = {}
+        for axis in ("x", "y"):
+            v = list(self.get_parameter("map_%s_limits" % axis).value or [])
+            out[axis] = [float(v[0]), float(v[1])] if len(v) == 2 and float(v[0]) < float(v[1]) else None
+        return out
 
     def load_drone_list(self):
         peers_path = os.path.expanduser(self.peers_file)

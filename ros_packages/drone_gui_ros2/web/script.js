@@ -7,6 +7,7 @@ class DroneGUI {
 
         this.initializeSocket();
         this.setupEventListeners();
+        this.setupSwarmMapLimits();
         this.updateConnectionStatus();
     }
 
@@ -31,6 +32,11 @@ class DroneGUI {
             this.updateDroneCards();
             this.updateSwarmMap();
             this.updateLastUpdateTime();
+        });
+
+        this.socket.on('map_config', (cfg) => {
+            this.mapDefaults = cfg || {};
+            this.updateSwarmMap();
         });
 
         this.socket.on('roaming_status', (data) => {
@@ -67,28 +73,76 @@ class DroneGUI {
         }
     }
 
-    // The swarm map: every drone at its position on a 1-m grid of the room (top view), and per pair how the two place each other,
-    // from their swarm_tf links summaries (relloc live per direction, room = both on the mocap, none = no common frame).
+    // The swarm map's limits: the page's fields (kept in this browser) over the GUI node's defaults (map_x_limits / map_y_limits),
+    // an axis without a valid pair fitted to the drones.
+    setupSwarmMapLimits() {
+        const ids = ['map-x-min', 'map-x-max', 'map-y-min', 'map-y-max'];
+        let saved = {};
+        try { saved = JSON.parse(localStorage.getItem('swarmMapLimits') || '{}') || {}; } catch (e) { saved = {}; }
+        ids.forEach(id => {
+            const el = document.getElementById(id);
+            if (!el) return;
+            if (saved[id] !== undefined && saved[id] !== '') el.value = saved[id];
+            el.addEventListener('input', () => { this.saveSwarmMapLimits(); this.updateSwarmMap(); });
+        });
+        const fit = document.getElementById('map-fit');
+        if (fit) fit.addEventListener('click', () => {
+            ids.forEach(id => { const el = document.getElementById(id); if (el) el.value = ''; });
+            this.saveSwarmMapLimits();
+            this.updateSwarmMap();
+        });
+    }
+
+    saveSwarmMapLimits() {
+        const v = {};
+        ['map-x-min', 'map-x-max', 'map-y-min', 'map-y-max'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) v[id] = el.value;
+        });
+        try { localStorage.setItem('swarmMapLimits', JSON.stringify(v)); } catch (e) { /* no storage: this page only */ }
+    }
+
+    swarmMapLimits(axis) {
+        const lo = parseFloat((document.getElementById(`map-${axis}-min`) || {}).value);
+        const hi = parseFloat((document.getElementById(`map-${axis}-max`) || {}).value);
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) return [lo, hi];
+        const d = (this.mapDefaults || {})[axis];
+        if (Array.isArray(d) && d.length === 2 && d[1] > d[0]) return d;
+        return null;
+    }
+
+    // The swarm map: every drone at its position (top view) and per pair how the two place each other, from their swarm_tf links
+    // summaries (relloc live per direction, room = both on the mocap, none = no common frame). One scale for both axes: the
+    // drawing's height follows the shown x/y ratio (within limits); when it cannot, the shorter axis shows more of the room.
     updateSwarmMap() {
         const svg = document.getElementById('swarm-map');
         if (!svg) return;
         const NS = 'http://www.w3.org/2000/svg';
-        const W = 640, H = 440, pad = 36;
-        // a drone is drawn once it has sent a position (PX4's, as the cards), greyed when that is over 2 s old
-        const all = Object.values(this.droneData);
+        const all = Object.values(this.droneData || {});
         const drones = all.filter(d => d.position && d.position_age_s !== null && d.position_age_s !== undefined);
         const unseen = all.filter(d => !drones.includes(d)).map(d => d.name);
         const num = d => parseInt((d.name.match(/[0-9]+$/) || ['-1'])[0], 10);
         const fresh = l => l && l.age_s !== undefined && l.age_s <= 3.0;
 
-        let xs = drones.map(d => d.position.x), ys = drones.map(d => d.position.y);
-        if (!xs.length) { xs = [0]; ys = [0]; }
-        let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
-        const grow = (a, b) => { const span = Math.max(6, b - a + 2), mid = (a + b) / 2; return [mid - span / 2, mid + span / 2]; };
-        [x0, x1] = grow(x0, x1); [y0, y1] = grow(y0, y1);
-        const scale = Math.min((W - 2 * pad) / (x1 - x0), (H - 2 * pad) / (y1 - y0));
-        const ox = (W - scale * (x1 - x0)) / 2, oy = (H - scale * (y1 - y0)) / 2;
-        const px = x => ox + (x - x0) * scale, py = y => H - oy - (y - y0) * scale;
+        // the ranges asked for, or fitted to the drones (at least 6 m, a metre of margin)
+        const fitRange = (vals) => {
+            if (!vals.length) vals = [0];
+            const a = Math.min(...vals), b = Math.max(...vals), span = Math.max(6, b - a + 2), mid = (a + b) / 2;
+            return [mid - span / 2, mid + span / 2];
+        };
+        let [x0, x1] = this.swarmMapLimits('x') || fitRange(drones.map(d => d.position.x));
+        let [y0, y1] = this.swarmMapLimits('y') || fitRange(drones.map(d => d.position.y));
+
+        // drawn at the panel's own width in pixels, so that text and markers keep their size whatever the view
+        const W = Math.max(320, Math.round(svg.clientWidth || 640)), padL = 38, padR = 14, padT = 22, padB = 34;
+        const pw = W - padL - padR;
+        const H = Math.round(Math.min(640, Math.max(260, padT + padB + pw * (y1 - y0) / (x1 - x0))));
+        const ph = H - padT - padB;
+        const scale = Math.min(pw / (x1 - x0), ph / (y1 - y0));        // px per metre, the same for x and y
+        const growX = (pw / scale - (x1 - x0)) / 2, growY = (ph / scale - (y1 - y0)) / 2;
+        x0 -= growX; x1 += growX; y0 -= growY; y1 += growY;              // fill the drawing at that scale
+        const px = x => padL + (x - x0) * scale, py = y => padT + (y1 - y) * scale;
+        svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
         const el = (tag, attrs, text) => {
             const e = document.createElementNS(NS, tag);
@@ -97,18 +151,31 @@ class DroneGUI {
             return e;
         };
         svg.replaceChildren();
-        svg.appendChild(el('rect', { x: 0, y: 0, width: W, height: H, class: 'map-bg' }));
-        for (let gx = Math.ceil(x0); gx <= x1; gx++) {
-            svg.appendChild(el('line', { x1: px(gx), y1: py(y0), x2: px(gx), y2: py(y1), class: gx === 0 ? 'map-axis' : 'map-grid' }));
-            svg.appendChild(el('text', { x: px(gx), y: H - oy + 14, class: 'map-tick', 'text-anchor': 'middle' }, `${gx}`));
-        }
-        for (let gy = Math.ceil(y0); gy <= y1; gy++) {
-            svg.appendChild(el('line', { x1: px(x0), y1: py(gy), x2: px(x1), y2: py(gy), class: gy === 0 ? 'map-axis' : 'map-grid' }));
-            svg.appendChild(el('text', { x: ox - 6, y: py(gy) + 4, class: 'map-tick', 'text-anchor': 'end' }, `${gy}`));
-        }
-        svg.appendChild(el('text', { x: W - ox, y: H - oy + 28, class: 'map-tick', 'text-anchor': 'end' }, 'x (m)'));
-        svg.appendChild(el('text', { x: ox - 6, y: oy - 8, class: 'map-tick', 'text-anchor': 'end' }, 'y (m)'));
+        const defs = el('defs', {});
+        const clip = el('clipPath', { id: 'swarm-map-clip' });
+        clip.appendChild(el('rect', { x: padL, y: padT, width: pw, height: ph }));
+        defs.appendChild(clip);
+        svg.appendChild(defs);
+        svg.appendChild(el('rect', { x: padL, y: padT, width: pw, height: ph, class: 'map-bg' }));
 
+        // grid: the finest of 0.5, 1, 2, 5, 10, 20, 50 m with at least 24 px between lines
+        const step = [0.5, 1, 2, 5, 10, 20, 50].find(s => s * scale >= 24) || 100;
+        const fmt = v => (Math.abs(v) < 1e-9 ? 0 : v).toFixed(step < 1 ? 1 : 0);
+        for (let gx = Math.ceil(x0 / step) * step; gx <= x1 + 1e-9; gx += step) {
+            svg.appendChild(el('line', { x1: px(gx), y1: padT, x2: px(gx), y2: padT + ph, class: Math.abs(gx) < 1e-9 ? 'map-axis' : 'map-grid' }));
+            svg.appendChild(el('text', { x: px(gx), y: padT + ph + 14, class: 'map-tick', 'text-anchor': 'middle' }, fmt(gx)));
+        }
+        for (let gy = Math.ceil(y0 / step) * step; gy <= y1 + 1e-9; gy += step) {
+            svg.appendChild(el('line', { x1: padL, y1: py(gy), x2: padL + pw, y2: py(gy), class: Math.abs(gy) < 1e-9 ? 'map-axis' : 'map-grid' }));
+            svg.appendChild(el('text', { x: padL - 6, y: py(gy) + 4, class: 'map-tick', 'text-anchor': 'end' }, fmt(gy)));
+        }
+        svg.appendChild(el('text', { x: padL + pw, y: padT + ph + 28, class: 'map-tick', 'text-anchor': 'end' }, `x (m) · grid ${step} m`));
+        svg.appendChild(el('text', { x: padL - 6, y: padT - 8, class: 'map-tick', 'text-anchor': 'end' }, 'y (m)'));
+
+        const plot = el('g', { 'clip-path': 'url(#swarm-map-clip)' });   // the pair lines, cut at the view's edge
+        svg.appendChild(plot);
+        const marks = el('g', {});                                       // the drones in the view (their names may cross the edge)
+        svg.appendChild(marks);
         // the pairs
         const pairMode = (a, b) => {
             const la = fresh(a.links) ? a.links : null, lb = fresh(b.links) ? b.links : null;
@@ -126,23 +193,29 @@ class DroneGUI {
             for (let j = i + 1; j < drones.length; j++) {
                 const a = drones[i], b = drones[j], mode = pairMode(a, b);
                 if (!mode) continue;
-                svg.appendChild(el('line', { x1: px(a.position.x), y1: py(a.position.y), x2: px(b.position.x), y2: py(b.position.y),
-                                             class: `edge edge-${mode}` }));
+                plot.appendChild(el('line', { x1: px(a.position.x), y1: py(a.position.y), x2: px(b.position.x), y2: py(b.position.y),
+                                              class: `edge edge-${mode}` }));
             }
         }
-        // the drones
+        // the drones (those outside the view are named below the map)
+        const outside = [];
         drones.forEach(d => {
             const x = px(d.position.x), y = py(d.position.y);
+            if (d.position.x < x0 || d.position.x > x1 || d.position.y < y0 || d.position.y > y1) {
+                outside.push(`${d.name} (${d.position.x.toFixed(1)}, ${d.position.y.toFixed(1)})`);
+                return;
+            }
             const g = el('g', { class: `map-drone ${d.connected && d.position_age_s <= 2.0 ? 'is-connected' : 'is-lost'}` });
             g.appendChild(el('circle', { cx: x, cy: y, r: 13 }));
             g.appendChild(el('text', { x: x, y: y + 4, 'text-anchor': 'middle', class: 'map-num' }, `${num(d)}`));
             g.appendChild(el('text', { x: x, y: y + 27, 'text-anchor': 'middle', class: 'map-label' },
                              `${d.name} · ${d.position.z.toFixed(1)} m`));
-            svg.appendChild(g);
+            marks.appendChild(g);
         });
-        if (unseen.length) {
-            svg.appendChild(el('text', { x: ox, y: H - 8, class: 'map-tick' }, `no position yet: ${unseen.join(', ')}`));
-        }
+        const notes = [];
+        if (unseen.length) notes.push(`no position yet: ${unseen.join(', ')}`);
+        if (outside.length) notes.push(`outside the view: ${outside.join(', ')}`);
+        if (notes.length) svg.appendChild(el('text', { x: padL, y: H - 6, class: 'map-tick' }, notes.join(' · ')));
     }
 
     updateDroneCards() {

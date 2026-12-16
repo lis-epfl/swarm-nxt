@@ -330,6 +330,12 @@ perception_pkgs_version: relloc-flight
 #   nxt1.local enable_cameras=true oak_usb_speed=super
 oak_usb_speed: super_plus
 
+# The ground station GUI's swarm map: the part of the room it shows by default, [min, max] in metres per axis
+# (host_launch.py.j2; x and y always at one scale). Unset: fitted to the drones. The page's own fields override them
+# (kept in that browser).
+# gui_map_x_limits: [-1.0, 11.0]
+# gui_map_y_limits: [-1.0, 7.0]
+
 drone_rosbag_topics:
   - "/{{ ns }}/*"
   # The planner's topics: all of this drone's own (its agent id is its place in the inventory, as
