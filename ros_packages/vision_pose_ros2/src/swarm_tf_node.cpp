@@ -144,9 +144,10 @@ class SwarmTf : public rclcpp::Node {
     min_pairs_ = static_cast<size_t>(declare_parameter<int>("min_pairs", 3));
     max_clock_ = declare_parameter<double>("max_clock_s", 0.2);
     lock_timeout_ = declare_parameter<double>("lock_timeout_s", 0.5);
-    // a change of relloc's transform that moves the peer's present position by more than this is a jump: the peer is marked
+    // a change of relloc's transform that moves the peer's present position by more than this (the planner's slack cap for
+    // relloc pairs, 5 cm; relloc's own steps outside lock changes are ~0.2 cm) is a jump: the peer is marked
     // "<frame>!" once in the tracked set, and the planner and the map builder take it as joining again (16 Dec 2026)
-    jump_m_ = declare_parameter<double>("relloc_jump_m", 0.10);
+    jump_m_ = declare_parameter<double>("relloc_jump_m", 0.05);
     own_agent_ = declare_parameter<int64_t>("own_agent", -1);  // this drone's planner index: its topics are /agent_<index>/...
     const auto peer_agents = declare_parameter<std::vector<int64_t>>("relloc_peer_agents", std::vector<int64_t>{});
     const auto none_ids = declare_parameter<std::vector<int64_t>>("none_peer_ids", std::vector<int64_t>{});
@@ -410,7 +411,7 @@ class SwarmTf : public rclcpp::Node {
   std::map<int, Pose> xf_;                    // relloc's latest transform per peer id
   std::map<int, Eigen::Vector3d> peer_vio_;   // the peer's latest position in its own VIO world
   std::map<int, bool> jumped_;                // relloc's transform jumped since the last tracked set
-  double jump_m_ = 0.10;
+  double jump_m_ = 0.05;
   std::map<int, double> alive_;               // when relloc last published a position for the peer (its route to it is live)
   int64_t own_agent_ = -1, own_id_ = -1;
   unsigned status_n_ = 0;
