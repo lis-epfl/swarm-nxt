@@ -87,7 +87,13 @@ optitrack_server_address: "192.168.194.3"
 # the map builder's unknown margin as the inflation's ball, not a cube. Simulated on nxt2 (one agent, 50 rooms at the
 # inflation limit, 10-cm maps): a56fb7d 36 goals / 10 stuck; the bench build of these changes (with two more left out here)
 # 44 / 0, no corridor gap, no polyhedron within 0.2 m of a true obstacle; this build compiled on nxt2, not flown yet.
-planner_version: b8c8136a9bc4452ceb011800e437379aa4e2eac5
+# 2098d0d (16 Dec 2026): the ray walk from a start exactly on a voxel boundary (voxel_grid_util Raycast: one voxel off along
+# an axis the ray goes down; the planner's line checks walk from trajectory points that can rest on a polyhedron's face) and
+# the simulated sensor marking only what the environment holds. The drones' depth maps are unchanged (rays from the cameras'
+# measured positions). This build simulated on nxt2 (with the bench's faster simulated sensor, 100 rooms checked against
+# their true boxes): 43 / 50 goals at the inflation limit and 47 / 50 with room to spare (reference 44 and 48), no corridor
+# gap, no polyhedron in or within 0.2 m of a true box in the map window, 9 of 9 restarts recovered.
+planner_version: 2098d0dcee987fa963be4891212d0bde4da91789
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
