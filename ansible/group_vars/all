@@ -96,10 +96,13 @@ optitrack_server_address: "192.168.194.3"
 # 5c601b6 (16 Dec 2026): the planner's reference velocity points along the path towards the goal (it pointed back towards
 # the drone since the planner's first version, a drag). Simulated on nxt2, the same 100 rooms: goals 42 / 50 and 47 / 50
 # (43 and 47 before), corridor safety counts 0, mean time to goal 3-6 % shorter, peak speed unchanged; not flown yet.
-# PLANNER_GATE (16 Dec 2026): other drones by frame mode (drone_launch.py.j2): one placed only through relloc is avoided by
+# 5c3b230 (16 Dec 2026): other drones by frame mode (drone_launch.py.j2): one placed only through relloc is avoided by
 # trajectory and cut out of the depth only while relloc holds it (swarm_tf_node's tracked set), one without a common
 # frame never (its points stay in the depth). Needs this repository's swarm_tf_node (traj_vio / traj_relloc / tracked).
-planner_version: 235857ff312328ea681270f1fc8e01825f14fe50
+# Then, same date: the time-aware planes as plain rows (solves p95 15-18 ms instead of 68-80 with two drones), join episodes
+# for a drone that joins on a conflicting course (no infeasible solve; simulated: 0.8 m kept from a ~2.3-m join crossing,
+# ~3.2 m head-on), up to 5 cm of slack for relloc's jitter. Changes the planner's Trajectory message: update every drone.
+planner_version: 5c3b23096f27c54de8809fd12f16831249726599
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
