@@ -93,7 +93,10 @@ optitrack_server_address: "192.168.194.3"
 # measured positions). This build simulated on nxt2 (with the bench's faster simulated sensor, 100 rooms checked against
 # their true boxes): 43 / 50 goals at the inflation limit and 47 / 50 with room to spare (reference 44 and 48), no corridor
 # gap, no polyhedron in or within 0.2 m of a true box in the map window, 9 of 9 restarts recovered.
-planner_version: 2098d0dcee987fa963be4891212d0bde4da91789
+# 5c601b6 (16 Dec 2026): the planner's reference velocity points along the path towards the goal (it pointed back towards
+# the drone since the planner's first version, a drag). Simulated on nxt2, the same 100 rooms: goals 42 / 50 and 47 / 50
+# (43 and 47 before), corridor safety counts 0, mean time to goal 3-6 % shorter, peak speed unchanged; not flown yet.
+planner_version: 5c601b67a08cb52ab4423c543169670f7572c8fe
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
