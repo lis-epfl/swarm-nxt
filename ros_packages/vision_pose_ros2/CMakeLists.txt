@@ -24,6 +24,8 @@ find_package(optitrack_multiplexer_ros2_msgs REQUIRED)
 find_package(swarmnxt_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(tf2_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(multi_agent_planner_msgs REQUIRED)
 
 set(DEPENDENCIES
   rclcpp
@@ -48,7 +50,7 @@ ament_target_dependencies(vision_pose_node ${DEPENDENCIES})
 # the /tf of the drone's planner, made on the drone: own pose from PX4, the others' through relloc (src/swarm_tf_node.cpp)
 add_executable(swarm_tf_node src/swarm_tf_node.cpp)
 target_link_libraries(swarm_tf_node Eigen3::Eigen)
-ament_target_dependencies(swarm_tf_node rclcpp builtin_interfaces geometry_msgs px4_msgs tf2_msgs)
+ament_target_dependencies(swarm_tf_node rclcpp builtin_interfaces geometry_msgs px4_msgs tf2_msgs std_msgs multi_agent_planner_msgs)
 
 install(TARGETS
   vision_pose_node

@@ -33,6 +33,10 @@ topics:
     type: decomp_ros_msgs/msg/PolyhedronArray
   agent_{{ current_drone_idx }}/seeds:
     type: sensor_msgs/msg/PointCloud2
+  # swarm_tf_node (16 Dec 2026): how this drone places every other one (relloc live or not, room, none), ~100 bytes once a second,
+  # for the ground station's swarm map
+  {{ns}}/swarm_tf/links:
+    type: std_msgs/msg/String
 {% for drone in groups['drones'] %}
 {% set drone_num_id = drone | regex_replace('\.local', '') | regex_search('[0-9]+$') %}
 {% set drone_idx = loop.index0 %}
@@ -43,6 +47,18 @@ topics:
 {% endif %}
 {% endfor %}
 {% set relloc_on = (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool)) %}
+{% if relloc_on %}
+  # the planner's trajectory in this drone's VIO world (swarm_tf_node, 16 Dec 2026) to every other relloc drone: a drone that places
+  # this one through relloc subscribes to it instead of traj_full (drone_launch.py.j2), so per pair one of the two is on the radio
+{% for drone in groups['drones'] %}
+{% set peer = hostvars[drone] %}
+{% if drone != inventory_hostname and (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
+  agent_{{ current_drone_idx }}/traj_vio:
+    type: multi_agent_planner_msgs/msg/Trajectory
+    to_domain: {{ drone | regex_replace('\.local', '') | regex_search('[0-9]+$') }}
+{% endif %}
+{% endfor %}
+{% endif %}
 {% if relloc_on and (relloc_ros_domain | default('', true) | string | trim) == '' %}
   # relloc (enable_relloc, relloc_ros_domain empty: group_vars/all): this drone's relloc topics to every other relloc drone's domain,
   # as traj_full above. Best effort, keep last 128: a keyframe is a burst of 36 datagrams. A topic goes on the radio only while that

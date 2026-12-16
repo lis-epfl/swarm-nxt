@@ -23,12 +23,26 @@
 //              peer's sample time (the drones' clocks follow the laptop's, as for the mocap); a pose not newer than the last one
 //              published for that peer is left out.
 //
+//   trajectories  (own_agent, relloc_peer_agents; 16 Dec 2026) the planners' trajectories between two relloc drones that do not
+//              both fly on the mocap: this drone's own (/agent_<own_agent>/traj_full, in the world it flies in) goes out converted
+//              into its VIO world (relation^-1, exact: the drone knows its own) on /agent_<own_agent>/traj_vio, which the bridge offers
+//              to every other relloc drone; a peer's arrives on /agent_<k>/traj_vio and is put into this drone's world through relloc's
+//              transform for it and this drone's relation, on /agent_<k>/traj_relloc (local), only while relloc holds a route to it
+//              (the lock_timeout_s rule of the poses). On the 8 Dec 2026 flight (vio_nav emulated) that mapping put the trajectories'
+//              points 3.7 cm (median) / 12.5 cm (worst) from where the senders were, against 7.8 / 17.5 cm and growing as received.
+//   tracked    tracked_topic (local, 10 Hz): the relloc peers placed through relloc right now, frame names separated by spaces. The
+//              planner waits for and avoids those of them (room peers always), the map builder cuts them out of its depth cloud.
+//   links      links_topic (1 Hz, ~100 bytes, for the ground station's swarm map): this drone's number and, per other drone, how it is
+//              placed: relloc (live or not), room (both on the mocap), none (no common frame: kept in the depth map, not avoided by
+//              trajectory).
+//
 // Replay of the 7 Dec 2026 21:59 flight (nxt3 + nxt6, a ROS domain each, domain_bridge between them): each drone placed the other at
 // 30 Hz, 5.1-5.2 cm (median, 9.0-9.3 p90) from that drone's PX4 position; relloc's transforms alone grade 3.4-3.7 cm.
 #include <algorithm>
 #include <cmath>
 #include <deque>
 #include <map>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +53,8 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
+#include <multi_agent_planner_msgs/msg/trajectory.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <tf2_msgs/msg/tf_message.hpp>
 
@@ -48,6 +64,8 @@ using geometry_msgs::msg::TransformStamped;
 using px4_msgs::msg::VehicleLocalPosition;
 using px4_msgs::msg::VehicleOdometry;
 using tf2_msgs::msg::TFMessage;
+using multi_agent_planner_msgs::msg::Trajectory;
+using StringMsg = std_msgs::msg::String;
 
 namespace {
 
@@ -71,6 +89,30 @@ Eigen::Quaterniond Tilt(double x, double y) {  // vision_pose_core's: about the 
 }
 
 double Sec(const builtin_interfaces::msg::Time &s) { return s.sec + 1e-9 * s.nanosec; }
+
+// a planner trajectory moved by x -> R x + t: positions, velocities and accelerations of every state, the yaw as the heading turned by
+// R; stamps and timing untouched (the planners' synchronisation reads them)
+Trajectory Moved(const Trajectory &in, const Eigen::Quaterniond &R, const Eigen::Vector3d &t) {
+  Trajectory out = in;
+  const Eigen::Matrix3d M = R.toRotationMatrix();
+  for (auto &st : out.states) {
+    if (st.position.size() >= 3) {
+      const Eigen::Vector3d p = M * Eigen::Vector3d(st.position[0], st.position[1], st.position[2]) + t;
+      st.position[0] = p.x(), st.position[1] = p.y(), st.position[2] = p.z();
+    }
+    if (st.velocity.size() >= 3) {
+      const Eigen::Vector3d v = M * Eigen::Vector3d(st.velocity[0], st.velocity[1], st.velocity[2]);
+      st.velocity[0] = v.x(), st.velocity[1] = v.y(), st.velocity[2] = v.z();
+    }
+    if (st.acceleration.size() >= 3) {
+      const Eigen::Vector3d a = M * Eigen::Vector3d(st.acceleration[0], st.acceleration[1], st.acceleration[2]);
+      st.acceleration[0] = a.x(), st.acceleration[1] = a.y(), st.acceleration[2] = a.z();
+    }
+  }
+  const Eigen::Vector3d h = M * Eigen::Vector3d(std::cos(in.yaw), std::sin(in.yaw), 0.0);
+  out.yaw = std::atan2(h.y(), h.x());
+  return out;
+}
 
 builtin_interfaces::msg::Time Stamp(double t) {
   builtin_interfaces::msg::Time s;
@@ -102,10 +144,21 @@ class SwarmTf : public rclcpp::Node {
     min_pairs_ = static_cast<size_t>(declare_parameter<int>("min_pairs", 3));
     max_clock_ = declare_parameter<double>("max_clock_s", 0.2);
     lock_timeout_ = declare_parameter<double>("lock_timeout_s", 0.5);
+    own_agent_ = declare_parameter<int64_t>("own_agent", -1);  // this drone's planner index: its topics are /agent_<index>/...
+    const auto peer_agents = declare_parameter<std::vector<int64_t>>("relloc_peer_agents", std::vector<int64_t>{});
+    const auto none_ids = declare_parameter<std::vector<int64_t>>("none_peer_ids", std::vector<int64_t>{});
+    const auto room_mode_ids = declare_parameter<std::vector<int64_t>>("room_mode_ids", std::vector<int64_t>{});  // links: room pairs
+    const auto tracked_topic = declare_parameter<std::string>("tracked_topic", own_.empty() ? "" : "/" + own_ + "/swarm_tf/tracked");
+    const auto links_topic = declare_parameter<std::string>("links_topic", own_.empty() ? "" : "/" + own_ + "/swarm_tf/links");
     if (own_.empty() || own_id < 0) throw std::invalid_argument("own_frame and own_id (the drone's number) are needed");
     if (room_peers.size() != room_ids.size()) throw std::invalid_argument("room_peers and room_peer_ids must have the same length");
     if (lever.size() != 3 || tilt_deg.size() != 2) throw std::invalid_argument("vio_lever_arm needs 3 values, room_tilt_deg 2");
     if (peers.size() != peer_ids.size()) throw std::invalid_argument("relloc_peers and relloc_peer_ids must have the same length");
+    if (!peer_agents.empty() && peer_agents.size() != peers.size())
+      throw std::invalid_argument("relloc_peer_agents (when given) must have the length of relloc_peers");
+    own_id_ = own_id;
+    for (const auto n : (room_mode_ids.empty() ? room_ids : room_mode_ids)) room_ids_.push_back(static_cast<int>(n));
+    for (const auto n : none_ids) none_ids_.push_back(static_cast<int>(n));
     lever_ = Eigen::Vector3d(lever[0], lever[1], lever[2]);
     mount_yaw_ = mount_yaw_deg * M_PI / 180.0;
     tilt_ = Tilt(tilt_deg[0] * M_PI / 180.0, tilt_deg[1] * M_PI / 180.0);
@@ -121,6 +174,16 @@ class SwarmTf : public rclcpp::Node {
     radio_ = create_publisher<TransformStamped>("/swarm_pose/room/d" + std::to_string(own_id), sensor);
     if (send_vio) radio_vio_ = create_publisher<TransformStamped>("/swarm_pose/vio/d" + std::to_string(own_id), sensor);
     timer_ = create_wall_timer(std::chrono::duration<double>(1.0 / hz), [this] { Send(); });
+    // this drone's own trajectory into its VIO world, for the relloc drones (the bridge offers it to them; on the radio only while one
+    // subscribes, and one does only for a pair that does not both fly on the mocap: drone_launch.py.j2)
+    if (send_vio && own_agent_ >= 0) {
+      const std::string a = "/agent_" + std::to_string(own_agent_);
+      traj_vio_pub_ = create_publisher<Trajectory>(a + "/traj_vio", 10);
+      traj_own_sub_ = create_subscription<Trajectory>(a + "/traj_full", 10, [this](Trajectory::ConstSharedPtr m) { OnOwnTraj(*m); });
+    }
+    if (!tracked_topic.empty()) tracked_pub_ = create_publisher<StringMsg>(tracked_topic, 10);
+    if (!links_topic.empty()) links_pub_ = create_publisher<StringMsg>(links_topic, 10);
+    status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { PublishStatus(); });
     for (size_t i = 0; i < room_peers.size(); ++i) {
       const std::string frame = room_peers[i];
       if (frame.empty() || frame == own_) continue;
@@ -142,9 +205,17 @@ class SwarmTf : public rclcpp::Node {
       pos_subs_.push_back(create_subscription<PointStamped>(base + "/position", 10, [this, id](PointStamped::ConstSharedPtr) { alive_[id] = Now(); }));
       peer_subs_.push_back(create_subscription<TransformStamped>("/swarm_pose/vio/d" + std::to_string(id), sensor,
                                                                  [this, id, frame](TransformStamped::ConstSharedPtr m) { OnPeer(id, frame, *m); }));
+      relloc_frames_[id] = frame;
+      if (!peer_agents.empty()) {
+        const std::string a = "/agent_" + std::to_string(peer_agents[i]);
+        traj_relloc_pubs_[id] = create_publisher<Trajectory>(a + "/traj_relloc", 10);
+        traj_subs_.push_back(create_subscription<Trajectory>(a + "/traj_vio", 10, [this, id](Trajectory::ConstSharedPtr m) { OnPeerTraj(id, *m); }));
+      }
     }
     RCLCPP_INFO(get_logger(), "own frame %s (d%ld), sending at %.0f Hz (also in the VIO world: %s), %zu peers through relloc, %zu in the room, lever arm [%.3f %.3f %.3f] m, mount yaw %.2f deg, room tilt [%.2f %.2f] deg",
                 own_.c_str(), static_cast<long>(own_id), hz, send_vio ? "yes" : "no", peers.size(), room_peers.size(), lever_.x(), lever_.y(), lever_.z(), mount_yaw_deg, tilt_deg[0], tilt_deg[1]);
+    RCLCPP_INFO(get_logger(), "trajectories: own into the VIO world %s, %zu peers' through relloc; %zu drones without a common frame (not placed); tracked on '%s', links on '%s'",
+                traj_vio_pub_ ? "yes" : "no", traj_relloc_pubs_.size(), none_ids_.size(), tracked_topic.c_str(), links_topic.c_str());
   }
 
  private:
@@ -255,10 +326,57 @@ class SwarmTf : public rclcpp::Node {
       radio_vio_->publish(Msg(s.t, own_ + "/vio", own_, rel_q_.conjugate() * (s.p - rel_p_), (rel_q_.conjugate() * s.q).normalized()));
   }
 
-  void OnPeer(int id, const std::string &frame, const TransformStamped &m) {
+  // relloc holds a route to the peer: its transform is known and its position for the peer came within lock_timeout_s
+  bool Live(int id) {
     const auto x = xf_.find(id);
     const auto a = alive_.find(id);
-    if (!rel_ok_ || x == xf_.end() || a == alive_.end() || Now() - a->second > lock_timeout_) return;
+    return rel_ok_ && x != xf_.end() && a != alive_.end() && Now() - a->second <= lock_timeout_;
+  }
+
+  void OnOwnTraj(const Trajectory &m) {  // the world it flies in -> its VIO world: relation^-1
+    if (!rel_ok_ || !traj_vio_pub_) return;
+    const Eigen::Quaterniond Ri = rel_q_.conjugate();
+    traj_vio_pub_->publish(Moved(m, Ri, -(Ri * rel_p_)));
+  }
+
+  void OnPeerTraj(int id, const Trajectory &m) {  // its VIO world -> this drone's (relloc) -> the world this drone flies in (relation)
+    const auto pub = traj_relloc_pubs_.find(id);
+    if (pub == traj_relloc_pubs_.end() || !Live(id)) return;
+    const Pose &x = xf_[id];
+    pub->second->publish(Moved(m, (rel_q_ * x.q).normalized(), rel_q_ * x.p + rel_p_));
+  }
+
+  void PublishStatus() {
+    std::ostringstream tr;
+    for (const auto &f : relloc_frames_) {
+      if (Live(f.first)) tr << (tr.tellp() > 0 ? " " : "") << f.second;
+    }
+    if (tracked_pub_) {
+      StringMsg m;
+      m.data = tr.str();
+      tracked_pub_->publish(m);
+    }
+    if (!links_pub_ || ++status_n_ % 10 != 0) return;  // the links once a second
+    std::ostringstream js;
+    js << "{\"d\":" << own_id_ << ",\"relloc\":{";
+    bool first = true;
+    for (const auto &f : relloc_frames_) {
+      js << (first ? "" : ",") << "\"" << f.first << "\":" << (Live(f.first) ? 1 : 0);
+      first = false;
+    }
+    js << "},\"room\":[";
+    for (size_t i = 0; i < room_ids_.size(); ++i) js << (i ? "," : "") << room_ids_[i];
+    js << "],\"none\":[";
+    for (size_t i = 0; i < none_ids_.size(); ++i) js << (i ? "," : "") << none_ids_[i];
+    js << "]}";
+    StringMsg m;
+    m.data = js.str();
+    links_pub_->publish(m);
+  }
+
+  void OnPeer(int id, const std::string &frame, const TransformStamped &m) {
+    if (!Live(id)) return;
+    const auto x = xf_.find(id);
     const Eigen::Vector3d v(m.transform.translation.x, m.transform.translation.y, m.transform.translation.z);
     const Eigen::Quaterniond qv = Eigen::Quaterniond(m.transform.rotation.w, m.transform.rotation.x, m.transform.rotation.y, m.transform.rotation.z).normalized();
     const Eigen::Vector3d p_vio = x->second.q * v + x->second.p;                 // its VIO world -> this drone's (relloc)
@@ -278,6 +396,16 @@ class SwarmTf : public rclcpp::Node {
   std::deque<std::pair<Pose, Pose>> pairs_;  // (VIO, PX4) at the same instant
   std::map<int, Pose> xf_;                    // relloc's latest transform per peer id
   std::map<int, double> alive_;               // when relloc last published a position for the peer (its route to it is live)
+  int64_t own_agent_ = -1, own_id_ = -1;
+  unsigned status_n_ = 0;
+  std::vector<int> room_ids_, none_ids_;
+  std::map<int, std::string> relloc_frames_;  // relloc peer number -> frame
+  rclcpp::Publisher<Trajectory>::SharedPtr traj_vio_pub_;
+  rclcpp::Subscription<Trajectory>::SharedPtr traj_own_sub_;
+  std::map<int, rclcpp::Publisher<Trajectory>::SharedPtr> traj_relloc_pubs_;
+  std::vector<rclcpp::Subscription<Trajectory>::SharedPtr> traj_subs_;
+  rclcpp::Publisher<StringMsg>::SharedPtr tracked_pub_, links_pub_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
   std::map<std::string, double> peer_t_;      // stamp of the last pose published for a peer frame
   rclcpp::Publisher<TFMessage>::SharedPtr tf_;
   rclcpp::Publisher<TransformStamped>::SharedPtr radio_, radio_vio_;

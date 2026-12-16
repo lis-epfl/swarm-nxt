@@ -26,11 +26,13 @@ acknowledgement, so it asks once per history depth + 1 messages (depth 10, domai
 at 240 Hz, 2.7 at 30 Hz, 0.9 at 10 Hz; depth 100: 2.3 at 240 Hz). A transient local publisher, or one with a depth of 1, asks at
 every message: one acknowledgement per message, up to 120 a second.
 
-A second table, TRAJECTORIES BETWEEN DRONES, counts what each drone's planner received of the others' trajectories (traj_full),
-without recording them: each planner logs one latency per trajectory it takes from each other drone (planner_logs/
+A second table, TRAJECTORIES BETWEEN DRONES, counts what each drone's planner received of the others' trajectories (traj_full, or
+traj_relloc for a drone it places through relloc), without recording them: each planner logs one latency per trajectory it takes from each other drone (planner_logs/
 com_latency_<its agent id>.csv, a line per other agent id in order, written when the planner stops), and each drone's bag holds
 the trajectories it sent (its own topic, recorded on the drone). The recorder's copy of another drone's trajectory would only
-tell what the recorder received: it is a copy of its own on the radio.
+tell what the recorder received: it is a copy of its own on the radio. How a drone placed each other one (16 Dec 2026: room, relloc or
+none) is in its swarm_tf_node summaries, recorded once a second (/<drone>/swarm_tf/links, a local topic): a drone it does not place
+(none) is left out of the table, and for one it places through relloc the planner only takes what came while relloc held it.
 
     python3 analyze_radio.py <consolidated log folder>
 """
@@ -500,12 +502,39 @@ def _planner_log(drone_dir, agent=None):
     return max(found, key=lambda x: os.path.getmtime(x[1])) if found else (None, None)
 
 
+def peer_modes(drone_dir, name):
+    """{other drone's number: (how this drone placed it: "room", "relloc" or "none", the share of its summaries in which relloc held
+    it, for relloc)} from the drone's swarm_tf_node summaries (/<name>/swarm_tf/links, one a second); {} without them (a run before
+    16 Dec 2026: every drone placed in the room)."""
+    import json
+    import struct
+    from mcap.reader import make_reader
+    topic, n, held, modes = "/%s/swarm_tf/links" % name, 0, {}, {}
+    for path in sorted(glob.glob(os.path.join(drone_dir, "bag", "*.mcap"))):
+        try:
+            with open(path, "rb") as f:
+                for _, _, m in make_reader(f).iter_messages(topics=[topic]):
+                    size = struct.unpack_from("<I" if m.data[1] == 1 else ">I", m.data, 4)[0]   # CDR: encapsulation, length with its NUL
+                    d = json.loads(bytes(m.data[8:8 + size - 1]).decode())
+                    n += 1
+                    for k, live in d.get("relloc", {}).items():
+                        modes[int(k)] = "relloc"
+                        held[int(k)] = held.get(int(k), 0) + (1 if live else 0)
+                    modes.update({int(k): "room" for k in d.get("room", [])})
+                    modes.update({int(k): "none" for k in d.get("none", [])})
+        except Exception:
+            continue
+    return {k: (v, held.get(k, 0) / n if v == "relloc" and n else None) for k, v in modes.items()}
+
+
 def planner_run(drone_dir):
     """(the drone's agent id, its com_latency file, the trajectories it sent, the time its recording began): what tells this run's
     files in planner_logs/ from the others. The drone never clears that folder (/tmp/planner_logs) and its agent id follows the
     inventory, so the folder can hold files of other ids and of earlier runs. The agent id: from the bag, the agent whose topics
-    other than traj_full the drone recorded (another drone's agent only arrives as traj_full); else from the planner log's name."""
-    ids = {int(m.group(1)) for t in read_meta(drone_dir) if (m := re.match(r"/agent_(\d+)/(.+)$", t)) and m.group(2) != "traj_full"}
+    other than its trajectories the drone recorded (another drone's agent is only there as traj_full, before 16 Dec 2026, or as
+    traj_relloc); else from the planner log's name."""
+    ids = {int(m.group(1)) for t in read_meta(drone_dir)
+           if (m := re.match(r"/agent_(\d+)/(.+)$", t)) and m.group(2) not in ("traj_full", "traj_relloc", "traj_vio")}
     bag_agent = next(iter(ids)) if len(ids) == 1 else None
     log_agent, log = _planner_log(drone_dir, bag_agent)
     agent = bag_agent if bag_agent is not None else log_agent
@@ -545,6 +574,7 @@ def trajectory_rows(log_dir):
         restarts = len(glob.glob(os.path.join(v["dir"], "agent_node_*.log")))
         if restarts > 1:
             notes.append("%s: its planner ran %d times in this run; received counts the last one only" % (rx, restarts))
+        modes = peer_modes(v["dir"], rx)
         mine = []
         for k, line in zip(others, lines):
             lat = np.array([float(x) for x in line.split(",") if x.strip()])
@@ -552,7 +582,16 @@ def trajectory_rows(log_dir):
             sent = drones[tx]["sent"] if tx is not None else None
             if not len(lat) and not sent:
                 continue                              # nothing sent, nothing received: a drone that did not plan, or did not fly
-            mine.append((tx or "agent %d" % k, sent, lat))
+            num = re.search(r"(\d+)$", tx) if tx is not None else None
+            mode, held = modes.get(int(num.group(1)), (None, None)) if num else (None, None)
+            if mode == "none":
+                notes.append("%s does not place %s (no common frame: not both on the mocap, not both with relloc), so its planner does "
+                             "not take %s's trajectories (by design): not in the table" % (rx, tx, tx))
+                continue
+            if mode == "relloc":
+                notes.append("%s places %s through relloc: its planner takes %s's trajectories only while relloc holds it (in %.0f %% of "
+                             "its summaries), so lost counts the ones held back too" % (rx, tx, tx, 100.0 * (held or 0.0)))
+            mine.append(((tx or "agent %d" % k) + (" (relloc)" if mode == "relloc" else ""), sent, lat))
         for tx, sent, lat in mine:
             rows.append(_traj_row(rx, tx, sent, lat))
             if sent is None:

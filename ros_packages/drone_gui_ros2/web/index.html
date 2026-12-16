@@ -83,6 +83,24 @@
             </div>
         </section>
 
+        <section class="swarm-map">
+            <h2>Swarm Map</h2>
+            <div class="swarm-map-card">
+                <svg id="swarm-map" viewBox="0 0 640 440" preserveAspectRatio="xMidYMid meet" role="img"
+                     aria-label="The drones on a 1-m grid of the room, and how each pair is placed for the planners"></svg>
+                <ul class="swarm-legend">
+                    <li><span class="lg lg-relloc"></span>relloc, both ways</li>
+                    <li><span class="lg lg-relloc-one"></span>relloc, one way</li>
+                    <li><span class="lg lg-relloc-wait"></span>relloc pair, no lock</li>
+                    <li><span class="lg lg-room"></span>same frame (both on mocap)</li>
+                    <li><span class="lg lg-none"></span>no common frame</li>
+                </ul>
+                <p class="swarm-note">Positions as the drones fly (PX4's, in the room), 1-m grid. Green or blue: the two planners avoid each
+                    other's trajectories; amber: only the drone whose relloc holds the other does. Any other pair sees each other only in
+                    the depth maps, as obstacles.</p>
+            </div>
+        </section>
+
         <section class="drone-grid">
             <h2>Individual Drone Status & Control</h2>
             <div id="drone-cards" class="cards-container">

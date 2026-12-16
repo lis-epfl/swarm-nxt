@@ -592,25 +592,57 @@ def generate_launch_description():
     # calibration's, as vision_pose_node gets them. respawn: without world -> {{ ns }} the map builder publishes no map, and nothing
     # is planned.
 {% set own_relloc = (enable_relloc | default(false) | bool) and vio_flags %}
+{% set own_mocap = not (vio_nav | default(false) | bool) %}
+{# How each other drone is placed (16 Dec 2026), by the two drones' flags:
+   room    both fly on the mocap: one frame, the room. Its trajectory (traj_full) is used as it arrives, it is always waited for and
+           avoided, and with depth it is cut out of the cloud by its room pose.
+   relloc  not both on the mocap, both run relloc (prefer_relloc: also when both fly on the mocap): placed through relloc only. Its
+           trajectory comes converted into its VIO world (traj_vio) and swarm_tf_node puts it into this drone's frame (traj_relloc);
+           it is waited for, avoided and cut out of the cloud only while relloc holds it (swarm_tf_node's tracked set).
+   none    neither: no common frame. Not avoided by trajectory, not waited for, and its points stay in the depth cloud (an obstacle). #}
 {% set relloc_peers = [] %}
+{% set relloc_agents = [] %}
+{% set room_mode = [] %}
+{% set room_agents = [] %}
+{% set none_peers = [] %}
+{% set none_agents = [] %}
 {% set room_peers = [] %}
 {% for drone in groups['drones'] if drone != inventory_hostname %}
 {% set peer = hostvars[drone] %}
-{% if own_relloc and (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
-{% set _ = relloc_peers.append(drone | regex_replace('\\.local', '')) %}
-{% elif enable_depth | default(false) | bool %}
-{% set _ = room_peers.append(drone | regex_replace('\\.local', '')) %}
+{% set peer_frame = drone | regex_replace('\\.local', '') %}
+{% set peer_mocap = not (peer.vio_nav | default(false) | bool) %}
+{% set peer_relloc = (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
+{% if own_mocap and peer_mocap and not (prefer_relloc | default(false) | bool and own_relloc and peer_relloc) %}
+{% set _ = room_mode.append(peer_frame) %}
+{% set _ = room_agents.append(groups['drones'].index(drone)) %}
+{% if enable_depth | default(false) | bool %}
+{% set _ = room_peers.append(peer_frame) %}
+{% endif %}
+{% elif own_relloc and peer_relloc %}
+{% set _ = relloc_peers.append(peer_frame) %}
+{% set _ = relloc_agents.append(groups['drones'].index(drone)) %}
+{% else %}
+{% set _ = none_peers.append(peer_frame) %}
+{% set _ = none_agents.append(groups['drones'].index(drone)) %}
 {% endif %}
 {% endfor %}
     swarm_tf_params = {"own_frame": "{{ ns }}", "own_id": {{ drone_num | int }}, "world_frame": "world", "rate_hz": 30.0,
-                       "send_vio": {{ 'True' if own_relloc else 'False' }}, "relloc_prefix": "/{{ ns }}/relloc/peer"}
+                       "send_vio": {{ 'True' if own_relloc else 'False' }}, "relloc_prefix": "/{{ ns }}/relloc/peer",
+                       "own_agent": {{ groups['drones'].index(inventory_hostname) }}}
 {% if vio_flags %}
     swarm_tf_params.update({"vio_lever_arm": vio_lever_arm, "room_tilt_deg": vio_room_tilt,
                             "mount_yaw_deg": float(vio_mount["mount_yaw_deg"]) if vio_mount else 0.0})
 {% endif %}
 {% if relloc_peers %}
     swarm_tf_params.update({"relloc_peers": {{ relloc_peers | to_json }},
-                            "relloc_peer_ids": {{ relloc_peers | map('regex_search', '[0-9]+$') | map('int') | list | to_json }}})
+                            "relloc_peer_ids": {{ relloc_peers | map('regex_search', '[0-9]+$') | map('int') | list | to_json }},
+                            "relloc_peer_agents": {{ relloc_agents | to_json }}})
+{% endif %}
+{% if room_mode %}
+    swarm_tf_params.update({"room_mode_ids": {{ room_mode | map('regex_search', '[0-9]+$') | map('int') | list | to_json }}})
+{% endif %}
+{% if none_peers %}
+    swarm_tf_params.update({"none_peer_ids": {{ none_peers | map('regex_search', '[0-9]+$') | map('int') | list | to_json }}})
 {% endif %}
 {% if room_peers %}
     swarm_tf_params.update({"room_peers": {{ room_peers | to_json }},
@@ -727,13 +759,19 @@ def generate_launch_description():
     # Format as the required string: "[x, y, z]"
     goal_position_str = f"[{goal_x}, {goal_y}, {goal_z}]"
 
-    # generate the frames to remove the pointcloud around their positions
-    swarm_frames = [
+    # every drone's frame, in the planners' order (agent_<index>), and the frames the map builder cuts out of its depth cloud: the
+    # drones in this one's frame (room) and those placed through relloc (gated: only while relloc holds them); a drone with no
+    # common frame stays in the cloud (drone_launch's frame modes above)
+    agent_frames = [
     {% for host in groups['drones'] %}
         "{{ host | regex_replace('\\.local', '') }}",
     {% endfor %}
     ]
-    swarm_frames_str = str(swarm_frames) # "[ 'nxt1', 'nxt2', ... ]"
+    swarm_frames = {{ (room_mode + relloc_peers) | to_json }}
+    swarm_frames_str = str(swarm_frames)
+    peer_modes = {"relloc_agents": str({{ relloc_agents | to_json }}), "ignored_agents": str({{ none_agents | to_json }}),
+                  "agent_frames": str(agent_frames), "gated_frames": str({{ relloc_peers | to_json }}),
+                  "tracked_topic": "{{ ('/' + ns + '/swarm_tf/tracked') if relloc_peers else '' }}"}
 
     # Current drone frame name (e.g., nxt7)
     # Using 'ns' variable from Ansible which is usually the hostname
@@ -757,6 +795,7 @@ def generate_launch_description():
             "pointcloud_topic": "/depth/pointcloud/combined",
             "agent_frame": drone_frame_name,
             "swarm_frames": swarm_frames_str,
+            **peer_modes,
         }.items(),
     )
 

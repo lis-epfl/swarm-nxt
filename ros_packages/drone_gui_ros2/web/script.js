@@ -29,6 +29,7 @@ class DroneGUI {
             this.droneData = data;
             this.lastUpdate = new Date();
             this.updateDroneCards();
+            this.updateSwarmMap();
             this.updateLastUpdateTime();
         });
 
@@ -63,6 +64,84 @@ class DroneGUI {
         } else {
             statusIndicator.classList.remove('connected');
             statusText.textContent = 'Disconnected';
+        }
+    }
+
+    // The swarm map: every drone at its position on a 1-m grid of the room (top view), and per pair how the two place each other,
+    // from their swarm_tf links summaries (relloc live per direction, room = both on the mocap, none = no common frame).
+    updateSwarmMap() {
+        const svg = document.getElementById('swarm-map');
+        if (!svg) return;
+        const NS = 'http://www.w3.org/2000/svg';
+        const W = 640, H = 440, pad = 36;
+        // a drone is drawn once it has sent a position (PX4's, as the cards), greyed when that is over 2 s old
+        const all = Object.values(this.droneData);
+        const drones = all.filter(d => d.position && d.position_age_s !== null && d.position_age_s !== undefined);
+        const unseen = all.filter(d => !drones.includes(d)).map(d => d.name);
+        const num = d => parseInt((d.name.match(/[0-9]+$/) || ['-1'])[0], 10);
+        const fresh = l => l && l.age_s !== undefined && l.age_s <= 3.0;
+
+        let xs = drones.map(d => d.position.x), ys = drones.map(d => d.position.y);
+        if (!xs.length) { xs = [0]; ys = [0]; }
+        let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+        const grow = (a, b) => { const span = Math.max(6, b - a + 2), mid = (a + b) / 2; return [mid - span / 2, mid + span / 2]; };
+        [x0, x1] = grow(x0, x1); [y0, y1] = grow(y0, y1);
+        const scale = Math.min((W - 2 * pad) / (x1 - x0), (H - 2 * pad) / (y1 - y0));
+        const ox = (W - scale * (x1 - x0)) / 2, oy = (H - scale * (y1 - y0)) / 2;
+        const px = x => ox + (x - x0) * scale, py = y => H - oy - (y - y0) * scale;
+
+        const el = (tag, attrs, text) => {
+            const e = document.createElementNS(NS, tag);
+            for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+            if (text !== undefined) e.textContent = text;
+            return e;
+        };
+        svg.replaceChildren();
+        svg.appendChild(el('rect', { x: 0, y: 0, width: W, height: H, class: 'map-bg' }));
+        for (let gx = Math.ceil(x0); gx <= x1; gx++) {
+            svg.appendChild(el('line', { x1: px(gx), y1: py(y0), x2: px(gx), y2: py(y1), class: gx === 0 ? 'map-axis' : 'map-grid' }));
+            svg.appendChild(el('text', { x: px(gx), y: H - oy + 14, class: 'map-tick', 'text-anchor': 'middle' }, `${gx}`));
+        }
+        for (let gy = Math.ceil(y0); gy <= y1; gy++) {
+            svg.appendChild(el('line', { x1: px(x0), y1: py(gy), x2: px(x1), y2: py(gy), class: gy === 0 ? 'map-axis' : 'map-grid' }));
+            svg.appendChild(el('text', { x: ox - 6, y: py(gy) + 4, class: 'map-tick', 'text-anchor': 'end' }, `${gy}`));
+        }
+        svg.appendChild(el('text', { x: W - ox, y: H - oy + 28, class: 'map-tick', 'text-anchor': 'end' }, 'x (m)'));
+        svg.appendChild(el('text', { x: ox - 6, y: oy - 8, class: 'map-tick', 'text-anchor': 'end' }, 'y (m)'));
+
+        // the pairs
+        const pairMode = (a, b) => {
+            const la = fresh(a.links) ? a.links : null, lb = fresh(b.links) ? b.links : null;
+            const na = String(num(a)), nb = String(num(b));
+            if ((la && la.room.includes(num(b))) || (lb && lb.room.includes(num(a)))) return 'room';
+            const ca = la && (nb in la.relloc), cb = lb && (na in lb.relloc);
+            if (ca || cb) {
+                const n = (ca && la.relloc[nb] === 1 ? 1 : 0) + (cb && lb.relloc[na] === 1 ? 1 : 0);
+                return n === 2 ? 'relloc' : (n === 1 ? 'relloc-one' : 'relloc-wait');
+            }
+            if ((la && la.none.includes(num(b))) || (lb && lb.none.includes(num(a)))) return 'none';
+            return null;  // no summary yet
+        };
+        for (let i = 0; i < drones.length; i++) {
+            for (let j = i + 1; j < drones.length; j++) {
+                const a = drones[i], b = drones[j], mode = pairMode(a, b);
+                if (!mode) continue;
+                svg.appendChild(el('line', { x1: px(a.position.x), y1: py(a.position.y), x2: px(b.position.x), y2: py(b.position.y),
+                                             class: `edge edge-${mode}` }));
+            }
+        }
+        // the drones
+        drones.forEach(d => {
+            const x = px(d.position.x), y = py(d.position.y);
+            const g = el('g', { class: `map-drone ${d.connected && d.position_age_s <= 2.0 ? 'is-connected' : 'is-lost'}` });
+            g.appendChild(el('circle', { cx: x, cy: y, r: 13 }));
+            g.appendChild(el('text', { x: x, y: y + 4, 'text-anchor': 'middle', class: 'map-num' }, `${num(d)}`));
+            g.appendChild(el('text', { x: x, y: y + 27, 'text-anchor': 'middle', class: 'map-label' },
+                             `${d.name} · ${d.position.z.toFixed(1)} m`));
+            svg.appendChild(g);
+        });
+        if (unseen.length) {
+            svg.appendChild(el('text', { x: ox, y: H - 8, class: 'map-tick' }, `no position yet: ${unseen.join(', ')}`));
         }
     }
 

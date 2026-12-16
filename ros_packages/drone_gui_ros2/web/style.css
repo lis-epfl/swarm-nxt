@@ -592,3 +592,46 @@ footer {
 .btn-plan-stop {
     color: var(--text-primary);
 }
+
+/* Swarm map (16 Dec 2026): the drones on a 1-m grid and how each pair is placed for the planners */
+.swarm-map { margin-bottom: 30px; }
+.swarm-map h2 {
+    text-align: center;
+    font-size: 1.8em;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 20px;
+}
+.swarm-map-card {
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 16px;
+    display: grid;
+    gap: 12px;
+}
+#swarm-map { width: 100%; max-height: 460px; display: block; }
+.map-bg { fill: var(--bg-color); }
+.map-grid { stroke: var(--border-color); stroke-width: 1; }
+.map-axis { stroke: var(--color-neutral-hover); stroke-width: 1.5; }
+.map-tick { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.edge { stroke-width: 3; stroke-linecap: round; }
+.edge-relloc { stroke: var(--color-green); }
+.edge-relloc-one { stroke: #f59e0b; stroke-width: 2; }
+.edge-relloc-wait { stroke: var(--color-neutral-hover); stroke-width: 2; stroke-dasharray: 2 6; }
+.edge-room { stroke: #60a5fa; stroke-width: 2; stroke-dasharray: 8 5; }
+.edge-none { stroke: var(--color-red); stroke-width: 1.5; stroke-dasharray: 1 7; opacity: 0.55; }
+.map-drone circle { fill: var(--card-bg); stroke: var(--color-green); stroke-width: 2.5; }
+.map-drone.is-lost circle { stroke: var(--color-neutral-hover); }
+.map-num { fill: var(--text-primary); font-size: 12px; font-weight: 700; }
+.map-label { fill: var(--text-secondary); font-size: 11px; paint-order: stroke; stroke: var(--bg-color); stroke-width: 4px;
+             stroke-linejoin: round; }  /* a halo: the pair lines pass under the names */
+.swarm-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 0.9em; color: var(--text-secondary); }
+.swarm-legend li { display: flex; align-items: center; gap: 8px; }
+.lg { display: inline-block; width: 26px; height: 0; border-top: 3px solid; }
+.lg-relloc { border-color: var(--color-green); }
+.lg-relloc-one { border-color: #f59e0b; border-top-width: 2px; }
+.lg-relloc-wait { border-color: var(--color-neutral-hover); border-top-style: dotted; border-top-width: 2px; }
+.lg-room { border-color: #60a5fa; border-top-style: dashed; border-top-width: 2px; }
+.lg-none { border-color: var(--color-red); border-top-style: dotted; border-top-width: 2px; opacity: 0.7; }
+.swarm-note { font-size: 0.85em; color: var(--text-secondary); }

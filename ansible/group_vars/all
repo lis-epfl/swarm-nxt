@@ -96,7 +96,10 @@ optitrack_server_address: "192.168.194.3"
 # 5c601b6 (16 Dec 2026): the planner's reference velocity points along the path towards the goal (it pointed back towards
 # the drone since the planner's first version, a drag). Simulated on nxt2, the same 100 rooms: goals 42 / 50 and 47 / 50
 # (43 and 47 before), corridor safety counts 0, mean time to goal 3-6 % shorter, peak speed unchanged; not flown yet.
-planner_version: 5c601b67a08cb52ab4423c543169670f7572c8fe
+# PLANNER_GATE (16 Dec 2026): other drones by frame mode (drone_launch.py.j2): one placed only through relloc is avoided by
+# trajectory and cut out of the depth only while relloc holds it (swarm_tf_node's tracked set), one without a common
+# frame never (its points stay in the depth). Needs this repository's swarm_tf_node (traj_vio / traj_relloc / tracked).
+planner_version: 235857ff312328ea681270f1fc8e01825f14fe50
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
@@ -329,7 +332,14 @@ oak_usb_speed: super_plus
 
 drone_rosbag_topics:
   - "/{{ ns }}/*"
-  - "/agent_[0-9]+/*"
+  # The planner's topics: all of this drone's own (its agent id is its place in the inventory, as
+  # the planner's) and, of the other drones, only what is made on this drone: traj_relloc, another
+  # drone's trajectory as swarm_tf_node puts it into this drone's frame (16 Dec 2026). Never a
+  # trajectory as it arrives (traj_full, traj_vio): the sender's bag has it, and every subscriber
+  # is one more copy of each packet on the radio. What this drone's planner took of each other
+  # drone is in its planner_logs/com_latency_<id>.csv (scripts/analyze_radio.py).
+  - "^/agent_{{ groups['drones'].index(inventory_hostname) }}/"
+  - "^/agent_[0-9]+/traj_relloc$"
   - "/fmu/*"
   - "/depth/*"
   # The estimator's pose of the onboard VIO. It is published only with enable_vio or vio_nav,

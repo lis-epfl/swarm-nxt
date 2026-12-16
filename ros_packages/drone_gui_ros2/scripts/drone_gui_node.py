@@ -63,6 +63,9 @@ class DroneGUINode(Node):
         self.drone_latencies = {}
         self.drone_list = []
         self.node_timestamps = {}
+        # swarm map: how each drone places the others (its swarm_tf_node's links summary, once a second, ~100 bytes)
+        self.drone_links = {}
+        self.drone_position_t = {}
         self.monitored_nodes = ["Mapping", "Planner"]
         self.hdsm_mapping = {}
 
@@ -220,6 +223,11 @@ class DroneGUINode(Node):
                 String, f"/{drone}/drone_health",
                 lambda msg, d=drone: self.node_health_callback(msg, d), 10
             )
+            # how this drone places the others (relloc live or not, room, none): swarm_tf_node, 1 Hz
+            self.create_subscription(
+                String, f"/{drone}/swarm_tf/links",
+                lambda msg, d=drone: self.links_callback(msg, d), 10
+            )
 
             # Ground Truth Subscription (RigidBodyStamped)
             if OPTITRACK_AVAILABLE:
@@ -333,6 +341,7 @@ class DroneGUINode(Node):
         self.drone_positions[drone_name].x = msg.x
         self.drone_positions[drone_name].y = -msg.y
         self.drone_positions[drone_name].z = -msg.z
+        self.drone_position_t[drone_name] = time.monotonic()  # the swarm map leaves out a drone that never sent one
 
         # Capture variance (square of standard deviation eph/epv)
         eph = getattr(msg, 'eph', 0.0)
@@ -356,6 +365,18 @@ class DroneGUINode(Node):
             "soc_estimate": msg.volt_based_soc_estimate,
             "voltage_v": msg.ocv_estimate_filtered,
             "warning": msg.warning
+        }
+
+    def links_callback(self, msg, drone_name):
+        try:
+            data = json.loads(msg.data)
+        except ValueError:
+            return
+        self.drone_links[drone_name] = {
+            "relloc": {str(k): int(v) for k, v in data.get("relloc", {}).items()},
+            "room": [int(k) for k in data.get("room", [])],
+            "none": [int(k) for k in data.get("none", [])],
+            "t": time.monotonic(),
         }
 
     def node_health_callback(self, msg, drone_name):
@@ -433,11 +454,22 @@ class DroneGUINode(Node):
                 "battery_warning": battery_status.get("warning", 0),
                 "latency_ms": latency_ms,
                 "position": {"x": pos.x, "y": pos.y, "z": pos.z},
+                "position_age_s": (round(time.monotonic() - self.drone_position_t[drone], 1)
+                                   if drone in self.drone_position_t else None),
                 "ground_truth": {"x": gt.x, "y": gt.y, "z": gt.z},
                 "ekf_variance": ekf_var,
-                "node_health": node_health
+                "node_health": node_health,
+                "links": self.links_for_gui(drone),
             }
         self.socketio.emit("drone_update", gui_data)
+
+    def links_for_gui(self, drone):
+        # how the drone places the others, with the summary's age (the page greys out a summary older than 3 s)
+        links = self.drone_links.get(drone)
+        if links is None:
+            return None
+        return {"relloc": links["relloc"], "room": links["room"], "none": links["none"],
+                "age_s": round(time.monotonic() - links["t"], 1)}
 
     def publish_global_command(self, command: str, enable: bool = True):
         msg = Trigger()
