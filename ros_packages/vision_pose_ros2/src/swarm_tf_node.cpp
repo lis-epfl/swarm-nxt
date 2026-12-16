@@ -144,6 +144,9 @@ class SwarmTf : public rclcpp::Node {
     min_pairs_ = static_cast<size_t>(declare_parameter<int>("min_pairs", 3));
     max_clock_ = declare_parameter<double>("max_clock_s", 0.2);
     lock_timeout_ = declare_parameter<double>("lock_timeout_s", 0.5);
+    // a change of relloc's transform that moves the peer's present position by more than this is a jump: the peer is marked
+    // "<frame>!" once in the tracked set, and the planner and the map builder take it as joining again (16 Dec 2026)
+    jump_m_ = declare_parameter<double>("relloc_jump_m", 0.10);
     own_agent_ = declare_parameter<int64_t>("own_agent", -1);  // this drone's planner index: its topics are /agent_<index>/...
     const auto peer_agents = declare_parameter<std::vector<int64_t>>("relloc_peer_agents", std::vector<int64_t>{});
     const auto none_ids = declare_parameter<std::vector<int64_t>>("none_peer_ids", std::vector<int64_t>{});
@@ -198,9 +201,15 @@ class SwarmTf : public rclcpp::Node {
       if (frame.empty() || frame == own_) continue;
       const std::string base = relloc_prefix + std::to_string(id);
       subs_.push_back(create_subscription<TransformStamped>(base + "/transform", 10, [this, id](TransformStamped::ConstSharedPtr m) {
-        auto &x = xf_[id];
-        x.q = Eigen::Quaterniond(m->transform.rotation.w, m->transform.rotation.x, m->transform.rotation.y, m->transform.rotation.z).normalized();
-        x.p = Eigen::Vector3d(m->transform.translation.x, m->transform.translation.y, m->transform.translation.z);
+        Pose n;
+        n.q = Eigen::Quaterniond(m->transform.rotation.w, m->transform.rotation.x, m->transform.rotation.y, m->transform.rotation.z).normalized();
+        n.p = Eigen::Vector3d(m->transform.translation.x, m->transform.translation.y, m->transform.translation.z);
+        const auto old = xf_.find(id);
+        if (old != xf_.end() && Live(id)) {
+          const Eigen::Vector3d v = peer_vio_[id];   // the peer's latest position in its VIO world (0 before the first)
+          if (((n.q * v + n.p) - (old->second.q * v + old->second.p)).norm() > jump_m_) jumped_[id] = true;
+        }
+        xf_[id] = n;
       }));
       pos_subs_.push_back(create_subscription<PointStamped>(base + "/position", 10, [this, id](PointStamped::ConstSharedPtr) { alive_[id] = Now(); }));
       peer_subs_.push_back(create_subscription<TransformStamped>("/swarm_pose/vio/d" + std::to_string(id), sensor,
@@ -349,7 +358,10 @@ class SwarmTf : public rclcpp::Node {
   void PublishStatus() {
     std::ostringstream tr;
     for (const auto &f : relloc_frames_) {
-      if (Live(f.first)) tr << (tr.tellp() > 0 ? " " : "") << f.second;
+      if (Live(f.first)) {
+        tr << (tr.tellp() > 0 ? " " : "") << f.second << (jumped_[f.first] ? "!" : "");
+        jumped_[f.first] = false;
+      }
     }
     if (tracked_pub_) {
       StringMsg m;
@@ -378,6 +390,7 @@ class SwarmTf : public rclcpp::Node {
     if (!Live(id)) return;
     const auto x = xf_.find(id);
     const Eigen::Vector3d v(m.transform.translation.x, m.transform.translation.y, m.transform.translation.z);
+    peer_vio_[id] = v;
     const Eigen::Quaterniond qv = Eigen::Quaterniond(m.transform.rotation.w, m.transform.rotation.x, m.transform.rotation.y, m.transform.rotation.z).normalized();
     const Eigen::Vector3d p_vio = x->second.q * v + x->second.p;                 // its VIO world -> this drone's (relloc)
     const Eigen::Vector3d p = rel_q_ * p_vio + rel_p_;                            // this drone's VIO world -> its world
@@ -395,6 +408,9 @@ class SwarmTf : public rclcpp::Node {
   std::deque<Pose> px4_;
   std::deque<std::pair<Pose, Pose>> pairs_;  // (VIO, PX4) at the same instant
   std::map<int, Pose> xf_;                    // relloc's latest transform per peer id
+  std::map<int, Eigen::Vector3d> peer_vio_;   // the peer's latest position in its own VIO world
+  std::map<int, bool> jumped_;                // relloc's transform jumped since the last tracked set
+  double jump_m_ = 0.10;
   std::map<int, double> alive_;               // when relloc last published a position for the peer (its route to it is live)
   int64_t own_agent_ = -1, own_id_ = -1;
   unsigned status_n_ = 0;
