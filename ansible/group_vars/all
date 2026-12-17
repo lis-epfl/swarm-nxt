@@ -28,7 +28,7 @@ host_fc_path: "{{ host_base_path }}/nxt_flight_controller"
 ns: "{{ ansible_hostname | map('regex_replace', '-', '_') | join('') }}" 
 drone_num: "{{ ns | regex_search('[0-9]+$') | default('0', true) }}"
 
-optitrack_server_address: "192.168.194.3"
+optitrack_server_address: "192.168.194.178"
 
 # The planner the drones run (HDSM): a commit of the branch swarm-nxt of
 # https://github.com/ctoumieh/multi_agent_pkgs, rather than the branch name, so what a drone runs
