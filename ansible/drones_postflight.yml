@@ -170,22 +170,8 @@
         - { src: "/tmp/mpc_logs/latest/", name: "mpc_logs" }
         - { src: "/tmp/planner_logs/", name: "planner_logs" }
 
-    - name: Pull Depth logs
-      when: enable_depth | default(false) | bool
-      ansible.posix.synchronize:
-        mode: pull
-        src: "/tmp/depth_logs/"
-        dest: "{{ host_base_path }}/consolidated_logs/latest/{{ ansible_hostname }}/depth_logs/"
-        recursive: yes
-        archive: yes
-        compress: yes
-        rsync_opts:
-          - "--mkpath"
-          # mcap (cams/recording.mcap) and db3 (rosbag2 sqlite) are already
-          # compressed; skip wire-compression for them to save CPU on both ends.
-          - "--skip-compress=mcap,db3,jpg,jpeg,png,zst,gz"
-      delegate_to: localhost
-      ignore_errors: true
+    # (no "Pull Depth logs" since 17 Dec 2026: the F7 depth node, depth_estimation_ros2 since 8 Dec, writes no /tmp/depth_logs; its
+    # timing is the 5-s report in its own log, copied with the other logs, which analyze_logs.py reads)
 
     # PX4's serial link during the flight: receive overruns (bytes lost on the UART; about
     # 0.55 lost PX4 messages per overrun on the bench) since drones_preflight.yml or

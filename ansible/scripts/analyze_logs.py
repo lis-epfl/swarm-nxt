@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import re
 import sys
 import time
 import pandas as pd
@@ -20,6 +21,12 @@ def load_csv_array(filepath):
         return np.array([])
 
 # --- CORE: Analyze individual drone stats ---
+DEPTH_REPORT = re.compile(
+    r"\[(\d+\.\d+)\] \[depth_estimation_node\]: ([\d.]+) Hz out \(([\d.]+) Hz in, (\d+) dropped, (\d+) bad\); per set: "
+    r"decode(?: \+ pieces)? ([\d.]+) ms, GPU ([\d.]+) ms, cloud \+ publish ([\d.]+) ms; from the arrival of the 4th image to the "
+    r"published cloud ([\d.]+) ms \(max ([\d.]+)\); from the image stamp ([\d.]+) ms \(max ([\d.]+)\); ([\d.]+) points")
+
+
 def analyze_drone(drone_path, offboard=None):
     """offboard: [(enter, exit)] of PX4's offboard mode from the bag, or None (no vehicle status)"""
     stats = {}
@@ -73,61 +80,28 @@ def analyze_drone(drone_path, offboard=None):
         except Exception:
             pass
 
-    # 2. Depth Logs
-    depth_log_file = drone_path / "depth_logs" / "depth_computation_times.csv"
-    if depth_log_file.exists():
-        try:
-            df = pd.read_csv(depth_log_file)
-            rect_cols = [c for c in df.columns if '_rect_ms' in c]
-            infer_cols = [c for c in df.columns if '_infer_ms' in c]
-            cloud_cols = [c for c in df.columns if '_cloud_ms' in c and c != 'max_cloud_ms']
-
-            # For PARALLEL execution, take MAX across pairs (not sum)
-            # This correctly represents wall-clock time when pairs run concurrently
-            df['max_rect'] = df[rect_cols].max(axis=1)
-            df['max_infer'] = df[infer_cols].max(axis=1)
-
-            stats['depth_rect_mean'] = df['max_rect'].mean()
-            stats['depth_rect_max'] = df['max_rect'].max()
-
-            # Use inference_wall_ms which captures actual wall time for the
-            # inference phase (includes preprocess + parallel rect + parallel infer)
-            if 'inference_wall_ms' in df.columns:
-                stats['depth_infer_mean'] = df['inference_wall_ms'].mean()
-                stats['depth_infer_max'] = df['inference_wall_ms'].max()
-            else:
-                stats['depth_infer_mean'] = df['max_infer'].mean()
-                stats['depth_infer_max'] = df['max_infer'].max()
-
-            # NEW: Use max_cloud_ms if available (pre-computed in C++)
-            if 'max_cloud_ms' in df.columns:
-                stats['depth_cloud_mean'] = df['max_cloud_ms'].mean()
-                stats['depth_cloud_max'] = df['max_cloud_ms'].max()
-            else:
-                df['max_cloud'] = df[cloud_cols].max(axis=1)
-                stats['depth_cloud_mean'] = df['max_cloud'].mean()
-                stats['depth_cloud_max'] = df['max_cloud'].max()
-
-            # NEW: Combined pointcloud publish time
-            if 'combined_publish_ms' in df.columns:
-                stats['depth_comb_mean'] = df['combined_publish_ms'].mean()
-                stats['depth_comb_max'] = df['combined_publish_ms'].max()
-
-            # NEW: Total wall time (end-to-end latency)
-            if 'total_wall_ms' in df.columns:
-                stats['depth_total_mean'] = df['total_wall_ms'].mean()
-                stats['depth_total_max'] = df['total_wall_ms'].max()
-            elif 'inference_wall_ms' in df.columns:
-                # Fallback: estimate total as inference_wall + max_cloud
-                if 'max_cloud_ms' in df.columns:
-                    df['total_approx'] = df['inference_wall_ms'] + df['max_cloud_ms']
-                else:
-                    df['total_approx'] = df['inference_wall_ms'] + df[cloud_cols].max(axis=1)
-                stats['depth_total_mean'] = df['total_approx'].mean()
-                stats['depth_total_max'] = df['total_approx'].max()
-
-        except Exception as e:
-            pass
+    # 2. Depth (F7, depth_estimation_ros2 since 8 Dec 2026): the node's report, one line per 5 s with verbose: true
+    #    ("<out> Hz out (<in> Hz in, <n> dropped, <n> bad); per set: decode <ms>, GPU <ms>, cloud + publish <ms>; from the arrival of
+    #    the 4th image to the published cloud <ms> (max <ms>); from the image stamp <ms> (max <ms>); <n> points"), in the node's log
+    #    that postflight copies; the reports whose 5 s end in PX4's offboard mode when the bag has it, else all of them
+    rows = []
+    for log in sorted(drone_path.glob("depth_estimation_node_*.log")):
+        for line in open(log, errors="replace"):
+            m = DEPTH_REPORT.search(line)
+            if m:
+                rows.append([float(v) for v in m.groups()])
+    if rows:
+        d = np.array(rows)
+        if offboard:
+            inside = np.array([any(a <= t <= b for a, b in offboard) for t in d[:, 0]])
+            if inside.any():
+                d = d[inside]
+                stats['depth_in_flight'] = True
+        # columns: t, out Hz, in Hz, dropped, bad, decode, GPU, cloud, 4th image -> cloud (mean, max), image stamp -> cloud (mean, max), points
+        stats['depth'] = {'n': len(d), 'out': (d[:, 1].mean(), d[:, 1].min()), 'in': d[:, 2].mean(), 'dropped': int(d[:, 3].sum()),
+                          'bad': int(d[:, 4].sum()), 'decode': (d[:, 5].mean(), d[:, 5].max()), 'gpu': (d[:, 6].mean(), d[:, 6].max()),
+                          'cloud': (d[:, 7].mean(), d[:, 7].max()), 'internal': (d[:, 8].mean(), d[:, 9].max()),
+                          'latency': (d[:, 10].mean(), d[:, 11].max()), 'points': d[:, 12].mean()}
 
     # 3. Planner & Mapping Logs
     planner_dir = drone_path / "planner_logs"
@@ -489,17 +463,27 @@ def main():
         )
         print("  * Other = PCL transform, point counting, thresholding, etc.")
 
-    # 4. DEPTH PIPELINE - Shows proper parallel timing
-    print_table(
-        "DEPTH PIPELINE (Mean / Max in ms) [Parallel: showing wall time]",
-        ["Infer Wall", "Cloud (max)", "Combine", "TOTAL"],
-        ["depth_infer", "depth_cloud", "depth_comb", "depth_total"],
-        all_stats
-    )
-    print("  * Infer Wall = preprocess + rectify + inference (all parallel pairs)")
-    print("  * Cloud (max) = slowest pointcloud generation across pairs")
-    print("  * Combine = time to assemble and publish combined pointcloud")
-    print("  * TOTAL = end-to-end wall time from callback to publish")
+    # 4. DEPTH PIPELINE (F7's 5-s reports)
+    print("\nDEPTH PIPELINE (F7, from its 5-s reports)")
+    print("-" * 132)
+    print(f"{'Drone':<10} | {'clouds/s mean/min':^17} | {'sets in/s':^9} | {'dropped/bad':^11} | {'decode ms':^11} | {'GPU ms':^11} | "
+          f"{'cloud ms':^11} | {'image -> cloud ms':^17} | {'points':^7}")
+    print("-" * 132)
+    any_depth = False
+    for name, s in all_stats.items():
+        d = s.get('depth')
+        if not d:
+            continue
+        any_depth = True
+        pair = lambda v, f="%.1f": (f + "/" + f) % v
+        print(f"{name:<10} | {pair(d['out']):^17} | {d['in']:^9.1f} | {'%d/%d' % (d['dropped'], d['bad']):^11} | {pair(d['decode']):^11} | "
+              f"{pair(d['gpu']):^11} | {pair(d['cloud']):^11} | {pair(d['latency'], '%.0f'):^17} | {d['points']:^7.0f}")
+        if not s.get('depth_in_flight'):
+            print(f"  ! {name}: no report inside PX4's offboard mode: the whole log")
+    if not any_depth:
+        print("  (no F7 report in the depth node's log: depth off, or verbose: false in depth_omninxt_params.yaml)")
+    print("  * per 5-s report, in flight (PX4 in offboard mode): mean / min of the clouds per second, mean / max of the stage times;")
+    print("    image -> cloud = from the images' capture stamp to the published cloud (mean / max); dropped = image sets the node skipped")
 
     # 5. SAFETY CHECK
     if len(trajectories) > 1:
