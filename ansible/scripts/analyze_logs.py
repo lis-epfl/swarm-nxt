@@ -223,11 +223,13 @@ def read_flight_bag(drone_path):
               "/fmu/out/battery_status", "/fmu/in/vehicle_command"]
     factory, decoders = DecoderFactory(), {}
     for path in paths:
+        factory = DecoderFactory()   # it caches by schema id, numbered per file like the channel ids
         with open(path, "rb") as f:
             for schema, channel, message in make_reader(f).iter_messages(topics=topics):
-                dec = decoders.get(channel.id)
+                # channel ids are numbered per file: a bag split into several files needs the file in the key
+                dec = decoders.get((path, channel.id))
                 if dec is None:
-                    dec = decoders[channel.id] = factory.decoder_for(channel.message_encoding, schema)
+                    dec = decoders[(path, channel.id)] = factory.decoder_for(channel.message_encoding, schema)
                 try:
                     m = dec(message.data)
                 except Exception:

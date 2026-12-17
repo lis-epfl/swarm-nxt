@@ -59,6 +59,7 @@ def _read_bag(drone_dir, ns):
     out = {k: [] for k in ("vio", "odom", "status", "mocap", "land", "arm")}
     factory, decoders, n_mocap = DecoderFactory(), {}, 0
     for path in sorted(glob.glob(os.path.join(drone_dir, "bag", "*.mcap"))):
+        factory = DecoderFactory()   # it caches by schema id, numbered per file like the channel ids
         with open(path, "rb") as f:
             for schema, channel, message in make_reader(f).iter_messages(topics=topics):
                 topic, t = channel.topic, message.log_time * 1e-9
@@ -66,9 +67,11 @@ def _read_bag(drone_dir, ns):
                     n_mocap += 1
                     if n_mocap % MOCAP_EVERY:
                         continue
-                dec = decoders.get(channel.id)
+                # channel ids are numbered per file: a bag split into several files (over 1 GiB, e.g. with the depth
+                # clouds) decoded one topic's messages with another's decoder in the second file
+                dec = decoders.get((path, channel.id))
                 if dec is None:
-                    dec = decoders[channel.id] = factory.decoder_for(channel.message_encoding, schema)
+                    dec = decoders[(path, channel.id)] = factory.decoder_for(channel.message_encoding, schema)
                 m = dec(message.data)
                 if topic == "/vio/poseimu":
                     p, q = m.pose.pose.position, m.pose.pose.orientation
