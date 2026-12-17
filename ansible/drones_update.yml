@@ -113,7 +113,8 @@
       ros_path: "{{ drone_ros_path }}"
 
   # relloc (perception_pkgs relloc-flight, relloc/README.md) runs XFeat's backbone in INT8 on both DLA cores: two TensorRT engines
-  # (relloc/scripts/build_xfeat_engine.py --dla, ~3 min), and keeps an engine for the GPU as its fallback (~1 min). An engine runs
+  # (relloc/scripts/build_xfeat_engine.py --dla, ~3 min); on a module with one DLA core (Orin NX 8 GB, e.g. nxt8) one engine of four
+  # images on core 0 (--dla --single), which the node takes when the pair is missing. It keeps an engine for the GPU as its fallback (~1 min). An engine runs
   # only on the TensorRT version it was built with: after a JetPack upgrade, run once with relloc_engines_rebuild=true (otherwise relloc
   # falls back to the next engine that loads, then to PyTorch, with a warning in the launch log and "XFeat on" in analyze_relloc.py's
   # table). Built on every drone, so that one that gets enable_relloc later has them. They stay in ~/relloc_engines, where relloc
@@ -126,15 +127,24 @@
           path: "{{ drone_base_path }}/relloc_engines"
           state: absent
 
-      - name: Build relloc's XFeat engines for the two DLA cores
-        # the second engine is written last: without it, the first one is from an interrupted build and goes too.
+      - name: Build relloc's XFeat engines for the DLA cores
+        # Two cores (16 GB module): the pair; the second engine is written last: without it, the first one is from an interrupted
+        # build and goes too. One core (8 GB module, no /dev/nvhost-ctrl-nvdla1): --dla stops at core 1 (trtexec "Cannot create DLA
+        # engine, 1 not available"), so the single engine of core 0 instead; a lone half of a pair is of no use there and goes.
         # Since perception_pkgs 21afba0 (1 Dec 2026) the DLA engines are built without TensorRT's normalisation kernel (names
-        # xfeat_b2n_...; the old xfeat_b2_... pair could freeze the GPU beside the VIO). An old pair may stay: relloc takes the new one first.
+        # xfeat_b2n_... / xfeat_b4n_...; the old xfeat_b2_... pair could freeze the GPU beside the VIO). An old pair may stay: relloc takes the new one first.
         ansible.builtin.shell: |
           E={{ drone_base_path }}/relloc_engines
-          [ -s $E/xfeat_b2n_800x1280_dla1_int8.engine ] && exit 0
-          rm -f $E/xfeat_b2n_800x1280_dla0_int8.engine
-          python3 {{ drone_base_path }}/repos/perception_pkgs/relloc/scripts/build_xfeat_engine.py --dla
+          B={{ drone_base_path }}/repos/perception_pkgs/relloc/scripts/build_xfeat_engine.py
+          if [ -e /dev/nvhost-ctrl-nvdla1 ]; then
+            [ -s $E/xfeat_b2n_800x1280_dla1_int8.engine ] && exit 0
+            rm -f $E/xfeat_b2n_800x1280_dla0_int8.engine
+            python3 $B --dla
+          else
+            rm -f $E/xfeat_b2n_800x1280_dla0_int8.engine
+            [ -s $E/xfeat_b4n_800x1280_dla0_int8.engine ] && exit 0
+            python3 $B --dla --single
+          fi
         args:
           executable: /bin/bash
         register: relloc_engines_dla
