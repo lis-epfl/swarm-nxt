@@ -102,7 +102,7 @@ optitrack_server_address: "192.168.194.3"
 # Then, same date: the time-aware planes as plain rows (solves p95 15-18 ms instead of 68-80 with two drones), join episodes
 # for a drone that joins on a conflicting course (no infeasible solve; simulated: 0.8 m kept from a ~2.3-m join crossing,
 # ~3.2 m head-on), up to 5 cm of slack for relloc's jitter. Changes the planner's Trajectory message: update every drone.
-planner_version: 84d30ab4b628814cb7239c984305002372c44472
+planner_version: 6e691e2e5b590055967fb0c0e5be1b40cda21cba
 
 # Camera/vision modes — independent flags. Either flag enables the oak camera driver
 # and the camera sync/focus preflight checks. enable_depth additionally launches the
