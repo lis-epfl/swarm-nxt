@@ -5,10 +5,11 @@
 //   own pose   PX4's odometry, the estimate the drone flies on (NED/FRD -> z up/FLU, as the planner reads PX4), on /tf as
 //              world -> <own_frame> at PX4's rate, from the moment PX4 says its position is valid.
 //   relation   where this drone's VIO world lies in that world: from each VIO pose and PX4's pose at the same instant, over the last
-//              window_s, the rotation T Rz(psi) (T the room tilt of the calibration, psi the circular mean of yaw(T^-1 R_px4 R_vio^-1)
-//              plus mount_yaw) and the pin from the mean positions; the VIO's IMU moved back to the rigid body's origin by the lever arm
-//              (vision_pose_node's conventions: on mocap PX4 flies the rigid body). Refreshed at every VIO pose, it follows the VIO's
-//              drift.
+//              window_s, the rotation T Rz(psi) (T the room tilt of the calibration, psi the circular mean of yaw(T^-1 R_px4 R_vio^-1))
+//              and the pin from the mean positions. With pose_at_imu (vision_pose_node's, since 18 Dec 2026) PX4 flies the IMU body on
+//              the mocap as on the VIO: the VIO is taken as it comes. Without it (as before) PX4 on the mocap flies the rigid body: the
+//              VIO's IMU is moved back to the rigid body's origin by the lever arm and mount_yaw is added to psi (which, on the VIO,
+//              counted the mount yaw twice). Refreshed at every VIO pose, it follows the VIO's drift.
 //   send       rate_hz times a second, PX4's latest pose, unless it was sent already, on /swarm_pose/room/d<own_id>
 //              (in its world, the room), and with send_vio the same pose in the own VIO world (relation^-1 applied to it: fresh, and
 //              in the frame relloc's transforms map) on /swarm_pose/vio/d<own_id>. The fleet bridge offers both to every other drone;
@@ -139,6 +140,8 @@ class SwarmTf : public rclcpp::Node {
     const auto vio_topic = declare_parameter<std::string>("vio_topic", "/vio/poseimu");
     const auto lever = declare_parameter<std::vector<double>>("vio_lever_arm", {0.0, 0.0, 0.0});
     const double mount_yaw_deg = declare_parameter<double>("mount_yaw_deg", 0.0);
+    // vision_pose_node's pose_at_imu: PX4 flies the IMU body (true) or, on the mocap, the rigid body (false)
+    pose_at_imu_ = declare_parameter<bool>("pose_at_imu", true);
     const auto tilt_deg = declare_parameter<std::vector<double>>("room_tilt_deg", {0.0, 0.0});
     window_ = declare_parameter<double>("window_s", 1.0);
     min_pairs_ = static_cast<size_t>(declare_parameter<int>("min_pairs", 3));
@@ -163,8 +166,9 @@ class SwarmTf : public rclcpp::Node {
     own_id_ = own_id;
     for (const auto n : (room_mode_ids.empty() ? room_ids : room_mode_ids)) room_ids_.push_back(static_cast<int>(n));
     for (const auto n : none_ids) none_ids_.push_back(static_cast<int>(n));
-    lever_ = Eigen::Vector3d(lever[0], lever[1], lever[2]);
-    mount_yaw_ = mount_yaw_deg * M_PI / 180.0;
+    // with pose_at_imu PX4 and the VIO describe the same body: nothing to move or turn
+    lever_ = pose_at_imu_ ? Eigen::Vector3d::Zero() : Eigen::Vector3d(lever[0], lever[1], lever[2]);
+    mount_yaw_ = pose_at_imu_ ? 0.0 : mount_yaw_deg * M_PI / 180.0;
     tilt_ = Tilt(tilt_deg[0] * M_PI / 180.0, tilt_deg[1] * M_PI / 180.0);
 
     tf_ = create_publisher<TFMessage>("/tf", 100);  // reliable: the map builder subscribes reliable
@@ -222,8 +226,10 @@ class SwarmTf : public rclcpp::Node {
         traj_subs_.push_back(create_subscription<Trajectory>(a + "/traj_vio", 10, [this, id](Trajectory::ConstSharedPtr m) { OnPeerTraj(id, *m); }));
       }
     }
-    RCLCPP_INFO(get_logger(), "own frame %s (d%ld), sending at %.0f Hz (also in the VIO world: %s), %zu peers through relloc, %zu in the room, lever arm [%.3f %.3f %.3f] m, mount yaw %.2f deg, room tilt [%.2f %.2f] deg",
-                own_.c_str(), static_cast<long>(own_id), hz, send_vio ? "yes" : "no", peers.size(), room_peers.size(), lever_.x(), lever_.y(), lever_.z(), mount_yaw_deg, tilt_deg[0], tilt_deg[1]);
+    RCLCPP_INFO(get_logger(), "own frame %s (d%ld), sending at %.0f Hz (also in the VIO world: %s), %zu peers through relloc, %zu in the room, pose point %s, VIO moved by [%.3f %.3f %.3f] m and turned by %.2f deg, room tilt [%.2f %.2f] deg",
+                own_.c_str(), static_cast<long>(own_id), hz, send_vio ? "yes" : "no", peers.size(), room_peers.size(),
+                pose_at_imu_ ? "the IMU" : "the rigid body's origin", -lever_.x(), -lever_.y(), -lever_.z(), mount_yaw_ * 180.0 / M_PI,
+                tilt_deg[0], tilt_deg[1]);
     RCLCPP_INFO(get_logger(), "trajectories: own into the VIO world %s, %zu peers' through relloc; %zu drones without a common frame (not placed); tracked on '%s', links on '%s'",
                 traj_vio_pub_ ? "yes" : "no", traj_relloc_pubs_.size(), none_ids_.size(), tracked_topic.c_str(), links_topic.c_str());
   }
@@ -290,7 +296,7 @@ class SwarmTf : public rclcpp::Node {
     Pose v;
     v.t = t;
     v.q = Eigen::Quaterniond(P.orientation.w, P.orientation.x, P.orientation.y, P.orientation.z).normalized();
-    v.p = Eigen::Vector3d(P.position.x, P.position.y, P.position.z) - v.q * lever_;  // the rigid body's origin, as the mocap and PX4
+    v.p = Eigen::Vector3d(P.position.x, P.position.y, P.position.z) - v.q * lever_;  // the point PX4 flies (lever_ 0 with pose_at_imu)
     Pose x;
     if (!std::isfinite(v.p.sum() + v.q.coeffs().sum()) || !Px4At(t, &x)) return;
     pairs_.push_back({v, x});
@@ -400,6 +406,7 @@ class SwarmTf : public rclcpp::Node {
   }
 
   std::string own_, world_;
+  bool pose_at_imu_ = true;
   Eigen::Vector3d lever_ = Eigen::Vector3d::Zero();
   double mount_yaw_ = 0.0, window_ = 1.0, max_clock_ = 0.2, lock_timeout_ = 0.5, sent_t_ = 0.0;
   size_t min_pairs_ = 3;

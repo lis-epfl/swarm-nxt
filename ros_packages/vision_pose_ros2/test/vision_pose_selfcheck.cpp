@@ -156,6 +156,14 @@ struct Scenario {
   };
 };
 
+// the point PX4 flies and the placed VIO describes: the IMU (pose_at_imu) or
+// the rigid body's origin
+Eigen::Vector3d Point(const Scenario &sc, const Truth &truth) {
+  return sc.params.pose_at_imu
+             ? Eigen::Vector3d(truth.p + (truth.q * sc.c.conjugate()) * sc.lever)
+             : truth.p;
+}
+
 struct Sent {
   double t = 0.0;  // arrival time of the input that produced it
   bool from_vio = false;
@@ -315,7 +323,7 @@ Record Run(const Scenario &sc) {
         record.placed.push_back({event.t, placed});
       }
     } else if (event.kind == 2) {
-      const Eigen::Vector3d p = truth.p + sc.px4_error(event.t);
+      const Eigen::Vector3d p = Point(sc, truth) + sc.px4_error(event.t);
       core.HandleVehicleOdometry(
           Stamp(event.t + (event.index == bad_odometry_index ? 3.0 : 0.0) -
                 (event.t >= sc.stamps_back_from ? 8.0 : 0.0)),
@@ -348,7 +356,7 @@ void PlacedError(const Scenario &sc, const Record &record, double from,
       continue;
     }
     const Truth truth = Flight(entry.first, sc.takeoff, sc.land, sc.slope);
-    *position = std::max(*position, (entry.second.p - truth.p).norm());
+    *position = std::max(*position, (entry.second.p - Point(sc, truth)).norm());
     const Eigen::Quaterniond q_i = truth.q * sc.c.conjugate();
     *angle = std::max(*angle, q_i.angularDistance(entry.second.q));
   }
@@ -384,7 +392,7 @@ int CountBadVio(const Scenario &sc, const Record &record, double from,
         Flight(sent.t - kVioDelay, sc.takeoff, sc.land, sc.slope);
     const Eigen::Vector3d p(sent.sample.position[0], -sent.sample.position[1],
                             -sent.sample.position[2]);
-    n += (p - truth.p).norm() > limit ? 1 : 0;
+    n += (p - Point(sc, truth)).norm() > limit ? 1 : 0;
   }
   return n;
 }
@@ -571,20 +579,28 @@ void CheckLeverArm() {
   sc.takeoff = 10.5;
   sc.duration = 26.0;
   sc.lever = Eigen::Vector3d(0.043, -0.045, -0.019);  // nxt3, 15 Oct 2026
-  double position, angle;
-  // without it the placement takes the lever arm in on the ground, and the VIO
-  // is off by its turn once the attitude changes
-  Record record = Run(sc);
-  PlacedError(sc, record, 0.0, &position, &angle);
-  Check(position > 0.01,
-        "without vio_lever_arm: placed VIO off the rigid body's origin in flight",
-        Fmt("max %.1f mm", 1e3 * position));
-  sc.params.vio_lever_arm = sc.lever;
-  record = Run(sc);
-  PlacedError(sc, record, 0.0, &position, &angle);
-  Check(position < 1e-6 && angle < 1e-6,
-        "with vio_lever_arm: placed VIO on the rigid body's origin within 1e-6 m",
-        Fmt("max %.3g m, %.3g rad over standstill and flight", position, angle));
+  for (const bool at_imu : {false, true}) {
+    sc.params.pose_at_imu = at_imu;
+    sc.params.vio_lever_arm = Eigen::Vector3d::Zero();
+    const char *point = at_imu ? "the IMU" : "the rigid body's origin";
+    double position, angle;
+    // without it the placement takes the lever arm in on the ground, and the
+    // VIO is off by its turn once the attitude changes
+    Record record = Run(sc);
+    PlacedError(sc, record, 0.0, &position, &angle);
+    Check(position > 0.01,
+          Fmt("without vio_lever_arm: placed VIO off %s in flight", point)
+              .c_str(),
+          Fmt("max %.1f mm", 1e3 * position));
+    sc.params.vio_lever_arm = sc.lever;
+    record = Run(sc);
+    PlacedError(sc, record, 0.0, &position, &angle);
+    Check(position < 1e-6 && angle < 1e-6,
+          Fmt("with vio_lever_arm: placed VIO on %s within 1e-6 m", point)
+              .c_str(),
+          Fmt("max %.3g m, %.3g rad over standstill and flight", position,
+              angle));
+  }
 }
 
 void CheckTilt() {
@@ -944,6 +960,34 @@ void CheckStartPose() {
   Check(std::isnan(record.last.body_tilt_deg) &&
             std::isnan(record.last.heading_fit_deg),
         "no body tilt and no heading fit without mocap");
+
+  // with a lever arm (pose_at_imu): start_position is the IMU's, and the IMU's
+  // motion is reproduced
+  sc.lever = Eigen::Vector3d(0.043, -0.045, -0.019);
+  sc.params.vio_lever_arm = sc.lever;
+  sc.params.pose_at_imu = true;
+  const Record lever = Run(sc);
+  if (lever.placed.empty()) {
+    Check(false, "with a lever arm: the VIO is placed");
+    return;
+  }
+  const PlacedPose &first_l = lever.placed.front().second;
+  Check((first_l.p - sc.params.start_position).norm() < 1e-9 &&
+            std::abs(Wrap(Yaw(first_l.q) - sc.params.start_yaw)) < 1e-9,
+        "with a lever arm: the IMU placed at start_position with start_yaw",
+        Fmt("%.3g m off", (first_l.p - sc.params.start_position).norm()));
+  position = 0.0;
+  for (const auto &entry : lever.placed) {
+    const Truth truth = Flight(entry.first, sc.takeoff, sc.land);
+    position = std::max(
+        position,
+        (entry.second.p - (to_start * (Point(sc, truth) - Point(sc, t0)) +
+                           sc.params.start_position))
+            .norm());
+  }
+  Check(position < 1e-6,
+        "with a lever arm: the IMU's flight reproduced within 1e-6 m",
+        Fmt("max %.3g m", position));
 }
 
 void CheckHeadingTrim() {
@@ -2315,13 +2359,125 @@ void CheckDefaults() {
 
 }  // namespace
 
+void CheckMocapAtImu() {
+  std::printf("mocap path: PX4 fed the IMU body (pose_at_imu)\n");
+  const Eigen::Vector3d lever(0.043, -0.045, -0.019);
+  const double mount = -3.1 * kDeg;
+  vision_pose::MocapSample sample;
+  sample.tracking_valid = true;
+  sample.stamp_ns = kEpochNs + 123456789;
+  sample.px = 1.25f;
+  sample.py = -2.5f;
+  sample.pz = 0.75f;
+  const Eigen::Quaterniond q_m =
+      (Rz(0.7) * Ry(0.2) * Rx(-0.15)).normalized();  // tilted in flight
+  sample.qx = static_cast<float>(q_m.x());
+  sample.qy = static_cast<float>(q_m.y());
+  sample.qz = static_cast<float>(q_m.z());
+  sample.qw = static_cast<float>(q_m.w());
+  const Eigen::Matrix3d d = Eigen::Vector3d(1.0, -1.0, -1.0).asDiagonal();
+  for (const bool at_imu : {true, false}) {
+    Params params;
+    params.has_mount = true;
+    params.mount_yaw = mount;
+    params.vio_lever_arm = lever;
+    params.pose_at_imu = at_imu;
+    VisionPoseCore core(params);
+    Px4Sample px4;
+    const bool sent = core.HandleMocap(sample, kSteady0, &px4);
+    const Eigen::Vector3d p_m(sample.px, sample.py, sample.pz);
+    // the IMU body: R_i = R_m Rz(mount) (C = Rz(-mount)), p_i = p_m + R_i L
+    const Eigen::Quaterniond q_i = at_imu ? q_m * Rz(mount) : q_m;
+    const Eigen::Vector3d p_i = at_imu ? Eigen::Vector3d(p_m + q_i * lever) : p_m;
+    const Eigen::Vector3d got(px4.position[0], px4.position[1], px4.position[2]);
+    const Eigen::Quaterniond expected(d * q_i.toRotationMatrix() * d);
+    const Eigen::Quaterniond got_q(px4.q[0], px4.q[1], px4.q[2], px4.q[3]);
+    Check(sent && (got - d * p_i).norm() < 2e-6,
+          at_imu ? "position = the IMU's, p_m + R_m Rz(mount_yaw) L, in NED"
+                 : "pose_at_imu false: position = the rigid body's origin",
+          Fmt("%.3g m off", (got - d * p_i).norm()));
+    Check(expected.angularDistance(got_q) < 2e-6,
+          at_imu ? "attitude = the IMU body's, R_m Rz(mount_yaw)"
+                 : "pose_at_imu false: attitude = the rigid body's",
+          Fmt("%.3g rad off", expected.angularDistance(got_q)));
+  }
+  // without a mount (no calibration) the IMU is taken for the rigid body
+  Params params;
+  params.pose_at_imu = true;
+  VisionPoseCore core(params);
+  Px4Sample px4;
+  core.HandleMocap(sample, kSteady0, &px4);
+  Check(px4.position[0] == sample.px && px4.position[1] == -sample.py &&
+            px4.position[2] == -sample.pz,
+        "no mount, no lever arm: the old conversion, unchanged");
+}
+
+void CheckVioNavAtImu() {
+  std::printf("state machine: VIO from the ground, IMU 6.5 cm from the rigid "
+              "body's origin, mount yaw 3.1 deg (pose_at_imu)\n");
+  Scenario sc;
+  sc.params = VioNav();
+  sc.params.pose_at_imu = true;
+  sc.params.mount_yaw = -3.1 * kDeg;
+  sc.c = Rz(3.1 * kDeg);
+  sc.lever = Eigen::Vector3d(0.043, -0.045, -0.019);
+  sc.params.vio_lever_arm = sc.lever;
+  sc.arm = 9.5;
+  sc.takeoff = 10.5;
+  sc.duration = 30.0;
+  const Record record = Run(sc);
+  const double t_vio = record.LogTime("pose source: MOCAP -> VIO (vio ready)");
+  Check(t_vio > 7.0 && t_vio < 7.2, "MOCAP -> VIO once 7 s of poses stand",
+        Fmt("at %.3f s", t_vio));
+  Check(record.last.source == Source::kVio && record.last.fallbacks == 0 &&
+            record.last.dist_exceed_count == 0,
+        "on the VIO to the end of a flight with attitude changes, no crossing "
+        "of the distance limit");
+  double worst = 0.0;
+  for (const auto &st : record.status) {
+    if (st.first > 11.0 && std::isfinite(st.second.px4_mocap_dist_m)) {
+      worst = std::max(worst, static_cast<double>(st.second.px4_mocap_dist_m));
+    }
+  }
+  Check(worst < 1e-4,
+        "PX4 (flying the IMU) against the mocap moved to the IMU: 0 in flight",
+        Fmt("max %.3g m", worst));
+  Check(CountBadVio(sc, record, t_vio, kInf, 2e-6) == 0,
+        "every VIO message on the IMU's true position within float32");
+  // the mocap messages before the switch: the IMU body as well
+  double position = 0.0, angle = 0.0;
+  const Eigen::Matrix3d d = Eigen::Vector3d(1.0, -1.0, -1.0).asDiagonal();
+  for (const Sent &sent : record.sent) {
+    if (sent.from_vio) {
+      continue;
+    }
+    const Truth truth = Flight(sent.t - kMocapDelay, sc.takeoff, sc.land);
+    const Eigen::Vector3d p = Point(sc, truth);
+    position = std::max(position, (Eigen::Vector3d(sent.sample.position[0],
+                                                   sent.sample.position[1],
+                                                   sent.sample.position[2]) -
+                                   d * p)
+                                      .norm());
+    const Eigen::Quaterniond expected(
+        d * (truth.q * sc.c.conjugate()).toRotationMatrix() * d);
+    angle = std::max(angle, expected.angularDistance(Eigen::Quaterniond(
+                                sent.sample.q[0], sent.sample.q[1],
+                                sent.sample.q[2], sent.sample.q[3])));
+  }
+  Check(position < 2e-6 && angle < 2e-6,
+        "mocap messages before it: the IMU's position and attitude",
+        Fmt("max %.3g m, %.3g rad", position, angle));
+}
+
 int main() {
   CheckMocapConversion();
+  CheckMocapAtImu();
   CheckPlacementExact();
   CheckTilt();
   CheckLeverArm();
   CheckRoomTilt();
   CheckVioNav();
+  CheckVioNavAtImu();
   CheckArmedBeforeReady();
   CheckDistanceFallback();
   CheckVioTimeout();

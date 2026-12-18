@@ -171,6 +171,17 @@ def generate_launch_description():
     except Exception as e:
         rosbag_notes.append(LogInfo(msg="[radio] the bridge config was not copied to the logs: " + repr(e)))
 
+    # ---- The point and axes PX4 flies (pose_at_imu in group_vars/all, 18 Dec 2026) ------------
+    # True: the IMU body, on the mocap as on the VIO: vision_pose_node moves the mocap to the IMU by
+    # the calibration's lever arm and mount yaw (mount.json in ~/vio_calib/current), and PX4, /tf,
+    # the poses the drones send each other and the map builder's cut of the other drones all
+    # describe the IMU: the point and axes of the estimator, of the depth clouds and of relloc, the
+    # same on every drone, with or without the mocap. False: on the mocap the rigid body's origin
+    # and axes, as until 18 Dec 2026 (on 17 Dec 2026 they turned every depth cloud in the planner's
+    # map by the mount yaw, 1.1 to 3.1 deg, and moved it by the lever arm, about 6 cm). Without a
+    # usable mount.json the IMU is taken for the rigid body either way.
+    pose_at_imu = {{ 'False' if (pose_at_imu | default(true) | string | lower) in ['false', '0', 'no', 'off'] else 'True' }}
+
 {% if vio_flags %}
     # ---- Onboard VIO (enable_vio / vio_nav in group_vars/all) --------------------------------
     # The estimator of perception_pkgs runs on the calibration folder the deploy tool left in
@@ -466,12 +477,13 @@ def generate_launch_description():
             # node identifies the rotation between rigid body and IMU at every start), so that
             # the attitude PX4 fuses does not step at the switch.
             "correct_mocap_attitude": vio_run["vio_nav"],
+            "pose_at_imu": pose_at_imu,
         }
 
     # "env": what the estimator was started with, the record of the flight settings it flew
     # (the package they came from changes with the next drones_update.yml).
     vio_run.update({"started": not vio_problem, "problem": vio_problem, "mount": vio_mount,
-                    "mount_problem": vio_mount_problem, "vision_pose_node": vision_pose_vio,
+                    "mount_problem": vio_mount_problem, "vision_pose_node": vision_pose_vio, "pose_at_imu": pose_at_imu,
                     "env": vio_env if not vio_problem else {}})
     try:
         with open(os.path.join(vio_log, "run.json"), "w") as f:
@@ -562,6 +574,33 @@ def generate_launch_description():
     # that stops here is the clearer failure. drones_update.yml builds it with the other
     # ros_packages of swarm-nxt.
     # respawn: should it die in flight, it comes back and feeds the mocap.
+    # pose_at_imu without the VIO block's parameters (no VIO flags, or the estimator not started):
+    # the lever arm and mount yaw of the calibration in ~/vio_calib/current, read as the VIO block
+    # reads them; none usable, the mocap goes to PX4 as it comes.
+    vision_pose_point = {"pose_at_imu": pose_at_imu}
+
+    def _imu_mount(path):
+        import json
+        try:
+            with open(path) as f:
+                mount = json.load(f)
+        except (OSError, ValueError) as e:
+            return {}, "no usable " + path + " (" + type(e).__name__ + ")"
+        num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        yaw, tilt, lever = mount.get("mount_yaw_deg"), mount.get("mount_tilt_deg", 0.0), mount.get("lever_arm_imu_m")
+        if not (num(yaw) and num(tilt) and 0.0 <= tilt <= 15.0):
+            return {}, path + " has no usable mount (mount_yaw_deg, mount_tilt_deg 0 to 15 deg)"
+        out = {"has_mount": True, "mount_yaw_deg": float(yaw)}
+        if isinstance(lever, list) and len(lever) == 3 and all(num(v) and abs(v) < 0.3 for v in lever):
+            out["vio_lever_arm"] = [float(v) for v in lever]
+        return out, ""
+
+    if pose_at_imu and "has_mount" not in {% if vio_flags %}vision_pose_vio{% else %}{}{% endif %}:
+        _point, _why = _imu_mount("{{ drone_base_path }}/vio_calib/current/mount.json")
+        vision_pose_point.update(_point)
+        rosbag_notes.append(LogInfo(msg="[pose] PX4 flies the IMU: mount yaw %.2f deg, lever arm %s m"
+                                        % (_point["mount_yaw_deg"], _point.get("vio_lever_arm", [0.0, 0.0, 0.0]))
+                                    if _point else "[pose] PX4 flies the rigid body's origin: " + _why))
     vision_pose = Node(
         package="vision_pose_ros2",
         executable="vision_pose_node",
@@ -571,6 +610,7 @@ def generate_launch_description():
                 # In the drone's namespace, which is what the bag records.
                 "odometry_topic": "/{{ ns }}/vio/odometry",
                 "status_topic": "/{{ ns }}/vio/status",
+                **vision_pose_point,
 {% if vio_flags %}
                 **vision_pose_vio,
 {% endif %}
@@ -628,7 +668,7 @@ def generate_launch_description():
 {% endfor %}
     swarm_tf_params = {"own_frame": "{{ ns }}", "own_id": {{ drone_num | int }}, "world_frame": "world", "rate_hz": 30.0,
                        "send_vio": {{ 'True' if own_relloc else 'False' }}, "relloc_prefix": "/{{ ns }}/relloc/peer",
-                       "own_agent": {{ groups['drones'].index(inventory_hostname) }}}
+                       "own_agent": {{ groups['drones'].index(inventory_hostname) }}, "pose_at_imu": pose_at_imu}
 {% if vio_flags %}
     swarm_tf_params.update({"vio_lever_arm": vio_lever_arm, "room_tilt_deg": vio_room_tilt,
                             "mount_yaw_deg": float(vio_mount["mount_yaw_deg"]) if vio_mount else 0.0})

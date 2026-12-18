@@ -318,14 +318,33 @@ def analyze_drone(drone_dir):
         yaw_here = np.degrees(np.arctan2(M_here[1, 0], M_here[0, 0]))
         r["dyaw"] = (yaw_here - float(mount.get("mount_yaw_deg", 0.0)) + 180.0) % 360.0 - 180.0
 
-    # the stream vision_pose_node placed in the room: what PX4 flies on with vio_nav
+    # the stream vision_pose_node placed in the room: what PX4 flies on with vio_nav. Since 18 Dec
+    # 2026 (pose_at_imu in vio/run.json) it is the IMU's position, compared with the mocap moved to
+    # the IMU as the node moves it: p_m + R_m Rz(mount_yaw) L; before, the rigid body's origin.
     od = bag["odom"]
     od = od[(od[:, 0] >= t0) & (od[:, 0] <= t1)] if len(od) else od
     if len(od) > 10:
-        e = np.linalg.norm(od[:, 1:4] - interp(od[:, 0], mc[:, 0], mc[:, 1:4]), axis=1)
+        mc_pt = mocap_at_pose_point(mc, run)
+        e = np.linalg.norm(od[:, 1:4] - interp(od[:, 0], mc_pt[:, 0], mc_pt[:, 1:4]), axis=1)
         r["flown"] = (float(np.sqrt(np.mean(e ** 2))) * 100, e.max() * 100)
-        r["placed_xyz"], r["mocap_xyz"] = od, mc[:, :4]
+        r["placed_xyz"], r["mocap_xyz"] = od, mc_pt[:, :4]
     return r
+
+
+def mocap_at_pose_point(mc, run):
+    """The mocap rows (t, p, q) at the point vision_pose_node's poses describe: the IMU when the run
+    had pose_at_imu (vio/run.json) and a mount, else the rigid body's origin as recorded."""
+    vp = run.get("vision_pose_node") or {}
+    at_imu = bool(run.get("pose_at_imu", vp.get("pose_at_imu", False)))
+    lever = vp.get("vio_lever_arm") or [0.0, 0.0, 0.0]
+    if not at_imu or not vp.get("has_mount") or not len(mc):
+        return mc
+    yaw = np.radians(float(vp.get("mount_yaw_deg", 0.0)))
+    Rz = np.array([[np.cos(yaw), -np.sin(yaw), 0.0], [np.sin(yaw), np.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
+    out = mc.copy()
+    out[:, 1:4] = mc[:, 1:4] + np.einsum("nij,j->ni", np.array([quat_to_R(q) @ Rz for q in mc[:, 4:8]]),
+                                         np.asarray(lever, float))
+    return out
 
 
 # ---------------------------------------------------------------- printing

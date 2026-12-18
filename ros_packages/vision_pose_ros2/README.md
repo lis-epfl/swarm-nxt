@@ -141,6 +141,7 @@ with a FATAL line. All parameters are read once at start.
 | `vio_timeout_s` | 0.33 | silence of the VIO that triggers the fallback (arrival time, rule 9b). Above the 325 ms of one lost pose on the recorded flight, below about 334 ms: the 400 ms of EKF2 minus the age of the poses (58 ms in the tests) and about 8 ms that the timer and the mocap add (rule 9b); to be set again from the pose age and the arrival jitter measured on the flight computer |
 | `vio_pos_var`, `vio_att_var` | 1e-6 | variances sent with the VIO |
 | `correct_mocap_attitude` | false | after a fallback send the attitude of the IMU body (`R_m C^T`) |
+| `pose_at_imu` | true | PX4 and the placed VIO describe the IMU body: the mocap goes to PX4 as `p_m + R_m Rz(mount_yaw) L` with attitude `R_m Rz(mount_yaw)` (`L` = `vio_lever_arm`; without `has_mount` the rigid body's attitude and origin), the placed VIO keeps the estimator's position, PX4's position is compared with the mocap moved the same way. false: the rigid body's origin and, on the mocap, its axes (until 18 Dec 2026). swarm_tf_node takes the same parameter |
 | `heading_trim_rate_dps` | 0.0 | slew rate of the heading trim; 0 = off |
 | `heading_trim_start_m`, `heading_trim_window_s`, `heading_trim_max_deg` | 2.0, 20.0, 2.0 | where it starts, how long it runs, its bound |
 | `vehicle_status_topic` | `/fmu/out/vehicle_status_v1` | arming state |
@@ -159,9 +160,11 @@ body at 240 Hz to every drone):
   `/swarm_pose/room/d<own_id>` (in the room), and with `send_vio` the same pose
   in the drone's VIO world on `/swarm_pose/vio/d<own_id>`: PX4's pose through
   the inverse of the VIO-to-room relation, which comes from each VIO pose and
-  PX4's pose at the same instant over the last `window_s` (heading as
-  `vision_pose_node`: mount yaw, room tilt, the IMU moved to the rigid body's
-  origin by `vio_lever_arm`).
+  PX4's pose at the same instant over the last `window_s` (room tilt of the
+  calibration; with `pose_at_imu`, the default, PX4 flies the IMU body as the
+  VIO describes it, so nothing else; without it the IMU is moved to the rigid
+  body's origin by `vio_lever_arm` and the mount yaw is added, as PX4 then
+  flies the rigid body on the mocap).
 - `world -> <peer>` for each `relloc_peers` entry: its VIO-world pose through
   relloc's transform for it (`<relloc_prefix><id>/transform`), then through
   this drone's relation, while relloc publishes a position for that peer

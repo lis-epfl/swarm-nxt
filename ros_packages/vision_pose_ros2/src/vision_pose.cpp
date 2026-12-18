@@ -161,6 +161,14 @@ VisionPose::VisionPose() : rclcpp::Node("vision_pose_node") {
                 "fallback to the mocap at %.2f m)",
                 vio_topic_.c_str(), params.fallback_dist_m);
   }
+  RCLCPP_INFO(get_logger(),
+              "Pose point: %s (lever arm [%.4f, %.4f, %.4f] m, mount yaw %.2f "
+              "deg%s)",
+              params.pose_at_imu ? "the IMU" : "the rigid body's origin",
+              params.vio_lever_arm.x(), params.vio_lever_arm.y(),
+              params.vio_lever_arm.z(),
+              params.has_mount ? params.mount_yaw * 180.0 / M_PI : 0.0,
+              params.has_mount ? "" : ", no mount");
   RCLCPP_INFO(get_logger(), "Vision pose node initialized, PX4 input on %s",
               px4_pub_->get_topic_name());
 }
@@ -231,6 +239,7 @@ void VisionPose::DeclareRosParameters() {
   DeclareDouble("vio_pos_var", 0.000001);
   DeclareDouble("vio_att_var", 0.000001);
   declare_parameter<bool>("correct_mocap_attitude", false, fixed);
+  declare_parameter<bool>("pose_at_imu", true, fixed);
   DeclareDouble("heading_trim_rate_dps", 0.0);
   DeclareDouble("heading_trim_start_m", 2.0);
   DeclareDouble("heading_trim_window_s", 20.0);
@@ -329,6 +338,7 @@ Params VisionPose::InitializeRosParameters() {
 
   params.correct_mocap_attitude =
       get_parameter("correct_mocap_attitude").as_bool();
+  params.pose_at_imu = get_parameter("pose_at_imu").as_bool();
 
   // heading trim
   const double trim_rate_dps =

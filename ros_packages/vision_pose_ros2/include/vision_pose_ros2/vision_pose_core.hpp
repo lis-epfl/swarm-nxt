@@ -67,9 +67,18 @@ struct Params {
   double vio_pos_var = 1e-6;
   double vio_att_var = 1e-6;
   // position of the IMU from the origin of the rigid body, in the IMU frame
-  // (metres), from the calibration: the VIO is moved back by it onto the
-  // point the mocap reports. Zero: the VIO is taken as it comes.
+  // (metres), from the calibration: inside, the VIO is moved back by it onto
+  // the point the mocap reports (placement, distances). Zero: the VIO is
+  // taken as it comes.
   Eigen::Vector3d vio_lever_arm = Eigen::Vector3d::Zero();
+  // What PX4 is fed and the placed VIO describe: the IMU body (true; the
+  // point and axes PX4 flies, the estimator's, the same on every drone and
+  // without the mocap), or the rigid body's origin and, from the mocap, its
+  // axes (false, as until 18 Dec 2026). The mocap goes to the IMU by the
+  // lever arm and the mount yaw: p_i = p_m + R_i L, R_i = R_m Rz(mount_yaw).
+  // On 17 Dec 2026 the rigid body's axes turned every depth cloud by the
+  // mount yaw (1.1-3.1 deg) in the planner's map.
+  bool pose_at_imu = true;
   // tilt of the VIO's world in the room, from the calibration (radians, the
   // rotation about the room's x and y axes that takes the room's vertical to
   // the VIO's): placed against the mocap, the VIO is turned by it on top of
@@ -110,7 +119,8 @@ struct Px4Sample {
   uint8_t reset_counter = 0;
 };
 
-// the VIO pose placed in the room (z up, IMU body FLU)
+// the VIO pose placed in the room (z up, IMU body FLU): the IMU's position
+// with pose_at_imu, else the rigid body's origin
 struct PlacedPose {
   int64_t stamp_ns = 0;
   Eigen::Vector3d p = Eigen::Vector3d::Zero();
@@ -288,6 +298,15 @@ class VisionPoseCore {
   void Fallback(Reason reason, const std::string &detail, double now_s);
 
   void SetSource(Source source, const std::string &reason);
+
+  // the attitude PX4 gets from a mocap attitude q_m: the IMU body's (R_m
+  // C^T after a fallback with correct_mocap_attitude, else R_m Rz(mount_yaw)
+  // with pose_at_imu) or the rigid body's
+  Eigen::Quaterniond FedAttitude(const Eigen::Quaterniond &q_m) const;
+  // the position PX4 gets from a mocap pose: with pose_at_imu the IMU's,
+  // p_m + R_i L with R_i = FedAttitude(q_m); else p_m
+  Eigen::Vector3d FedPosition(const Eigen::Vector3d &p_m,
+                              const Eigen::Quaterniond &q_m) const;
 
   // conversions to the PX4 message
   void FillMocap(const MocapSample &sample, Px4Sample *px4) const;

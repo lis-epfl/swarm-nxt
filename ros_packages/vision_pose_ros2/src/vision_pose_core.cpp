@@ -358,6 +358,9 @@ VisionPoseCore::VioResult VisionPoseCore::HandleVio(const VioPose &pose,
   }
   placing_ = placed_now;
 
+  // the placed pose at the rigid body's origin, for the comparisons with the
+  // mocap
+  Eigen::Vector3d p_w = Eigen::Vector3d::Zero();
   if (placed_) {
     if (armed_) {
       if (paired) {
@@ -366,20 +369,25 @@ VisionPoseCore::VioResult VisionPoseCore::HandleVio(const VioPose &pose,
       SlewTrim(pose.stamp_ns, prev_stamp_ns);
     }
     const Eigen::Quaterniond q_psi = Placement(psi0_ + trim_);
+    p_w = q_psi * (p_v - p_v0_) + p_0_;
     placed->stamp_ns = pose.stamp_ns;
-    placed->p = q_psi * (p_v - p_v0_) + p_0_;
     placed->q = q_psi * q_v;
+    // with pose_at_imu the IMU's position: the lever arm taken off above
+    // comes back, turned with the placed attitude (= q_psi (pose.p - p_v0_)
+    // + p_0_)
+    placed->p = params_.pose_at_imu ? p_w + placed->q * params_.vio_lever_arm
+                                    : p_w;
     result.placed = true;
 
     // distance to the mocap
     if (paired) {
-      EvaluateVioDistance(placed->p, p_m, now_s);
+      EvaluateVioDistance(p_w, p_m, now_s);
     } else if (source_ == Source::kVio) {
       vio_above_ = false;
     }
   }
   if (waits) {
-    waiting_ring_.Push({pose.stamp_ns, p_v, q_v, result.placed, placed->p});
+    waiting_ring_.Push({pose.stamp_ns, p_v, q_v, result.placed, p_w});
   }
 
   MaybeSwitchToVio(now_s);
@@ -687,6 +695,11 @@ bool VisionPoseCore::Place() {
   psi0_ = params_.start_yaw - std::atan2(sum_sin, sum_cos);
   p_v0_ = sum_v / static_cast<double>(poses);
   p_0_ = params_.start_position;
+  if (params_.pose_at_imu) {
+    // the start position is the IMU's: the pin, at the rigid body's origin
+    // inside, is that far from it
+    p_0_ -= Rz(psi0_) * vio_ring_.Newest().q * params_.vio_lever_arm;
+  }
   q_c_ = Eigen::Quaterniond::Identity();
   body_tilt_ = kNaN;
   trim_ = 0.0;
@@ -794,9 +807,12 @@ void VisionPoseCore::EvaluatePx4Distance(double now_s) {
     const OdometryEntry entry = odometry_pending_.Oldest();
     odometry_pending_.PopOldest();
     Eigen::Vector3d p_m = Eigen::Vector3d::Zero();
-    if (!InterpolateMocap(entry.stamp_ns, &p_m, nullptr)) {
+    Eigen::Quaterniond q_m = Eigen::Quaterniond::Identity();
+    if (!InterpolateMocap(entry.stamp_ns, &p_m, &q_m)) {
       continue;  // no valid mocap around this stamp: not evaluated
     }
+    // the point PX4 is fed (the IMU with pose_at_imu), from the mocap
+    p_m = FedPosition(p_m, q_m);
     const Eigen::Vector3d p_m_ned(p_m.x(), -p_m.y(), -p_m.z());
     const double dist = (entry.p_ned - p_m_ned).norm();
     px4_mocap_dist_ = dist;
@@ -852,19 +868,55 @@ void VisionPoseCore::SetSource(Source source, const std::string &reason) {
   source_changed_ = true;
 }
 
-void VisionPoseCore::FillMocap(const MocapSample &sample,
-                               Px4Sample *px4) const {
-  px4->timestamp_sample = StampToPx4Us(sample.stamp_ns);
-  // negative values for FLU -> FRD
-  px4->position[0] = sample.px;
-  px4->position[1] = -sample.py;
-  px4->position[2] = -sample.pz;
+Eigen::Quaterniond VisionPoseCore::FedAttitude(
+    const Eigen::Quaterniond &q_m) const {
   if (fallback_latched_ && params_.correct_mocap_attitude && have_feed_c_) {
     // after a fallback PX4 keeps the attitude of the IMU body it had on the
     // VIO: R_m C^T instead of the rigid body's R_m
-    const Eigen::Quaterniond q_i =
-        Eigen::Quaterniond(sample.qw, sample.qx, sample.qy, sample.qz) *
-        q_c_feed_.conjugate();
+    return q_m * q_c_feed_.conjugate();
+  }
+  if (params_.pose_at_imu && params_.has_mount) {
+    // the IMU body's heading: the rigid body's turned by the mount yaw (C =
+    // Rz(-mount_yaw) for a pure yaw mount, R_i = R_m C^T)
+    return q_m * Rz(params_.mount_yaw);
+  }
+  return q_m;
+}
+
+Eigen::Vector3d VisionPoseCore::FedPosition(
+    const Eigen::Vector3d &p_m, const Eigen::Quaterniond &q_m) const {
+  if (!params_.pose_at_imu) {
+    return p_m;
+  }
+  return p_m + FedAttitude(q_m) * params_.vio_lever_arm;
+}
+
+void VisionPoseCore::FillMocap(const MocapSample &sample,
+                               Px4Sample *px4) const {
+  px4->timestamp_sample = StampToPx4Us(sample.stamp_ns);
+  const Eigen::Quaterniond q_m(sample.qw, sample.qx, sample.qy, sample.qz);
+  const double norm2 = q_m.squaredNorm();
+  // a sample marked valid with a quaternion that is no rotation (a quaternion
+  // of zeros) goes as the old node sent it: at the rigid body's origin, with
+  // that quaternion (PX4 leaves such an attitude out)
+  const bool rotation = norm2 > 0.81 && norm2 < 1.21;
+  const Eigen::Vector3d p_m(sample.px, sample.py, sample.pz);
+  // negative values for FLU -> FRD
+  if (rotation && params_.pose_at_imu) {
+    const Eigen::Vector3d p = FedPosition(p_m, q_m.normalized());
+    px4->position[0] = static_cast<float>(p.x());
+    px4->position[1] = static_cast<float>(-p.y());
+    px4->position[2] = static_cast<float>(-p.z());
+  } else {
+    px4->position[0] = sample.px;
+    px4->position[1] = -sample.py;
+    px4->position[2] = -sample.pz;
+  }
+  const bool fed_turned =
+      (fallback_latched_ && params_.correct_mocap_attitude && have_feed_c_) ||
+      (params_.pose_at_imu && params_.has_mount);
+  if (rotation && fed_turned) {
+    const Eigen::Quaterniond q_i = FedAttitude(q_m);
     SetPx4Attitude(static_cast<float>(q_i.w()), static_cast<float>(q_i.x()),
                    static_cast<float>(q_i.y()), static_cast<float>(q_i.z()),
                    px4);

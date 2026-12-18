@@ -182,9 +182,9 @@ enable_depth: false
 # The estimator gives the position of the flight controller's IMU, the mocap that of its rigid
 # body's origin: on nxt3 about 6.5 cm apart, which shows as up to about 4 cm of error in hard
 # turns. A calibration flown in the mocap that tilts enough puts that lever arm in mount.json
-# (lever_arm_imu_m, perception_pkgs selfcalib), and vision_pose_node then moves the VIO onto
-# the rigid body's origin, the point PX4 gets from the mocap. Without it (older calibrations,
-# gentle flights) the VIO is taken as it comes.
+# (lever_arm_imu_m, perception_pkgs selfcalib). With pose_at_imu (below) vision_pose_node moves
+# the mocap onto the IMU by it; without pose_at_imu it moves the VIO onto the rigid body's origin
+# instead. Without it (older calibrations, gentle flights) the two points are taken for one.
 # vio_nav also needs that calibration's mount.json, which takes a calibration flight in the
 # mocap. The mount is solved against the estimator's first pose. Until perception_pkgs dc8d058
 # that was the first pose after the takeoff; now it is one on the ground, about 3 s after the
@@ -211,6 +211,20 @@ enable_depth: false
 # checks before the start. After the start both refuse, with either flag, a drone whose
 # estimator is not fed or whose VIO does not become ready and, with vio_nav, has not taken
 # over on the ground: its stack is stopped again, unless the drone is armed.
+# pose_at_imu (18 Dec 2026): true = PX4 flies the IMU body, on the mocap as on the VIO. vision_pose_node
+# moves the mocap to the IMU by the calibration's lever arm and mount yaw (mount.json in
+# ~/vio_calib/current, read with or without the VIO flags): p = p_mocap + R_mocap Rz(mount_yaw) L,
+# attitude R_mocap Rz(mount_yaw). PX4, /tf, the poses the drones send each other, the planner's
+# map (its depth clouds are in the IMU's axes) and the cut of the other drones then all describe the
+# IMU: the point and axes of the estimator and of relloc, the same on every drone, with or without the
+# mocap. It is also the point PX4 assumes (EKF2_EV_POS_X/Y/Z are 0 on the fleet). false = as until
+# 18 Dec 2026: on the mocap PX4 flies the rigid body's origin and axes. On 17 Dec 2026 that turned
+# every depth cloud in the planner's map by the mount yaw (-3.1 deg on nxt3, -1.5 on nxt6, +1.1 on
+# nxt10: 5 to 27 cm at 5 m) and moved it by the lever arm (about 6 cm); and on the VIO (vio_nav)
+# swarm_tf_node counted the mount yaw twice, which in a replay of the 17 Dec 08:10 flight placed the
+# relloc peers 11 to 23 cm off (5.5 to 6.5 cm with pose_at_imu). Without a usable mount.json the IMU is
+# taken for the rigid body either way. Every drone of a flight must have the same setting.
+pose_at_imu: true
 enable_vio: false
 vio_nav: false
 vio_matching: true
