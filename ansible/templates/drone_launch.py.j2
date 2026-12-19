@@ -127,7 +127,7 @@ def generate_launch_description():
     # for swarm_tf_node, 10 s for the planner's world -> agent_<id>), a few a second, while
     # the map builder's reliable /tf on the same drone stayed on time. A best effort
     # subscription has no such state to fall into, and /tf stays on the drone, so nothing
-    # changes on the radio. Depth 100: about 0.7 s of swarm_tf_node's 100 + 30 Hz.
+    # changes on the radio. Depth 100: about 0.9 s of swarm_tf_node's 100 + 10 Hz.
     # To see it on a drone: launch.log has one "Overriding subscription profile for
     # /fmu/out/..." line per PX4 topic and one for /tf, or a line starting with "[bag]"
     # that says why not.
@@ -666,7 +666,12 @@ def generate_launch_description():
 {% set _ = none_agents.append(groups['drones'].index(drone)) %}
 {% endif %}
 {% endfor %}
-    swarm_tf_params = {"own_frame": "{{ ns }}", "own_id": {{ drone_num | int }}, "world_frame": "world", "rate_hz": 30.0,
+    # rate_hz: how often this drone's pose goes to the other drones (/swarm_pose, over the radio; its own /tf stays at PX4's rate).
+    # 10 Hz since 19 Dec 2026 (30 before): replayed on the four-drone flight of 18 Dec 10:55 (14,310 lookups of the map builder's cut),
+    # 10 Hz fails as few lookups as 30 (0.01 %), places the drones the same against the mocap (5.8 / 10.6 / 17.2 cm p50 / p95 / max)
+    # and differs from 30 Hz by 1.3 cm at p99 (8 cm at most); the pose for a cloud's stamp is there 119 ms before the cloud at p5
+    # (164 at 30 Hz). Saves 20 packets a second per other drone, each way.
+    swarm_tf_params = {"own_frame": "{{ ns }}", "own_id": {{ drone_num | int }}, "world_frame": "world", "rate_hz": 10.0,
                        "send_vio": {{ 'True' if own_relloc else 'False' }}, "relloc_prefix": "/{{ ns }}/relloc/peer",
                        "own_agent": {{ groups['drones'].index(inventory_hostname) }}, "pose_at_imu": pose_at_imu}
 {% if vio_flags %}

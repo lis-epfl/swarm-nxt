@@ -156,7 +156,8 @@ body at 240 Hz to every drone):
 
 - `world -> <own_frame>` from PX4's odometry (NED/FRD to z up/FLU, as the
   planner reads PX4), at PX4's rate, once PX4's position is valid.
-- 30 times a second (`rate_hz`) PX4's latest pose on
+- `rate_hz` times a second (30 by default, 10 in the fleet's launch file since
+  19 Dec 2026) PX4's latest pose on
   `/swarm_pose/room/d<own_id>` (in the room), and with `send_vio` the same pose
   in the drone's VIO world on `/swarm_pose/vio/d<own_id>`: PX4's pose through
   the inverse of the VIO-to-room relation, which comes from each VIO pose and
