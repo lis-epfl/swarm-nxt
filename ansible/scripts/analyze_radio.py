@@ -11,7 +11,8 @@ Two views of the same link, per drone:
             subscribes to it on the other side (radio/graph.json: the subscriptions of every topic with their program and
             reliability, taken by drones_postflight.yml while the stacks still ran). Fast DDS sends each subscribing program
             its own copy of a packet (one copy, however many subscriptions the program has), and a topic nothing subscribes to
-            is not sent at all.
+            is not sent at all. With a radio domain (radio_domain in group_vars/all) only the bridges meet, so a message goes out
+            once for every machine on which something subscribes to it: the pairs of export and import are found in the configs.
 A bridged topic that cannot be counted is named under the table: nothing that can use the radio is left out silently, and what
 the counters saw beyond the count (discovery, clock sync, ssh) is the "not counted" row.
 
@@ -113,6 +114,27 @@ def read_bridge(path):
         return out
     except Exception:
         return None
+
+
+def through_radio_domain(entries, machines):
+    """The entries (read_bridge's, with their owner) as sender -> receiver pairs. A domain that is no machine's own (machines) and that
+    entries lead into and out of is a radio domain: what one machine exports into it and another imports from it becomes one entry
+    marked 'single' (one subscriber on the radio, the other machine's bridge, however many programs it feeds there). Entries that go
+    straight into a machine's domain stay as they are."""
+    radio = {e["to"] for e in entries} & {e["from"] for e in entries} - set(machines)
+    if not radio:
+        return entries
+    out = [e for e in entries if e["from"] not in radio and e["to"] not in radio]
+    exports = {}
+    for e in entries:
+        if e["to"] in radio:
+            exports.setdefault((e["to"], e["as"]), []).append(e)
+    for i in entries:
+        if i["from"] in radio:
+            for e in exports.get((i["from"], i["topic"]), []):
+                if e["from"] != i["to"]:
+                    out.append(dict(e, **{"as": i["as"], "to": i["to"], "single": True}))
+    return out
 
 
 NO_TOPIC = (0, 0, None, False, 0, None)
@@ -293,6 +315,7 @@ def analyse(log_dir):
 
     entries = [dict(e, owner=k) for k, v in drones.items() for e in (v["bridge"] or [])]
     entries += [dict(e, owner="host") for e in (host["bridge"] or [])]
+    entries = through_radio_domain(entries, by_num)
     for k, v in flown.items():
         if v["bridge"] is None:
             notes.append("%s: no radio/bridge_config.yaml in its logs, what it sends through its bridge is not counted" % k)
@@ -344,6 +367,8 @@ def analyse(log_dir):
             else:
                 copies = 1 + int(e["as"] in drones[dst]["meta"])
             acked = copies if reliable else 0
+        if e.get("single"):                           # the receiving machine's bridge is the only subscriber on the radio
+            copies, acked = min(copies, 1), min(copies, 1) if reliable else 0
         where = "%s -> %s" % (src.replace("host", "laptop"), dst.replace("host", "laptop"))
         if copies == 0:
             # Offered and not sent. For the laptop it is worth saying what one subscriber (RViz) would put on the radio; between
@@ -440,7 +465,7 @@ def print_tables(log_dir):
         last = drone
     notes = ["per second of the flight: Mbit/s mean / median / max, packets/s mean / max; not counted = measured - counted (means)",
              "measured = the counters of the drone's network interface, once a second: everything on the link",
-             "counted = every bridged topic, a copy per program that subscribes to it on the other side, headers and the "
+             "counted = every bridged topic, a copy per program that subscribes to it on the other side (with a radio domain: per machine), headers and the "
              "acknowledgements of reliable topics included (analyze_radio.py); relloc from its dumps"]
     for drone, (names, mbit, pkts) in sorted(res["idle"].items()):
         notes.append("%s: not on the radio, nothing on the laptop subscribed to them: %s; one subscriber (RViz) would add %.2f Mbit/s, "

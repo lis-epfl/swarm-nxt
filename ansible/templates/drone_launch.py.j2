@@ -83,6 +83,23 @@ echo "[planner_cpu] no FIFO-99 thread in agent_node after 120 s: the planner's o
 def generate_launch_description():
     hdsm_idx = {{ groups['drones'].index(inventory_hostname) }}
 
+    # The bridge to the other machines. With radio_domain (group_vars/all) radio_bridge (radio_bridge_ros2): the same config format,
+    # topics imported on demand, and every message from another machine comes through it, so it is respawned; without, domain_bridge.
+{% if (radio_domain | default('', true) | string | trim) != '' %}
+    bridge_node = Node(
+        package="radio_bridge_ros2",
+        executable="radio_bridge",
+        name="domain_bridge",
+        output="log",
+        arguments=["{{ drone_ros_path }}/config/bridge_config.yaml"],
+        # real time, above the VIO (RR 40) and below the FIFO 50 of the programs it feeds: the mocap and the commands come through here.
+        # Bench, 24 Dec 2026, processors loaded as with VIO, relloc and depth: 99 % of the mocap within 3 ms, as with the other
+        # wiring; at normal priority within 14 ms.
+        prefix=["chrt -r 45"],
+        respawn=True,
+        respawn_delay=0.2,
+    )
+{% else %}
     bridge_node = Node(
         package="domain_bridge",
         executable="domain_bridge",
@@ -90,6 +107,7 @@ def generate_launch_description():
         output="log",
         arguments=["{{ drone_ros_path }}/config/bridge_config.yaml"],
     )
+{% endif %}
     bag_dir = os.path.join(os.environ.get("ROS_LOG_DIR"), "bag")
     rosbag_cmd = [
         "ros2",

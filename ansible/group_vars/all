@@ -331,6 +331,22 @@ relloc_rt_priority: 5
 relloc_nice: 5
 relloc_ros_domain: ""
 relloc_engines_rebuild: false
+
+# radio_domain (on since 24 Dec 2026): where the machines meet. Empty: the wiring until then, each drone's domain_bridge publishes its topics
+# straight into the laptop's domain 0 and into every other drone's domain, and the laptop's into every drone's. That puts the bridges of
+# every other machine into each drone's domain, so all ~19 programs of a drone keep DDS discovery (announcements, topic lists,
+# heartbeats and acknowledgements) going with each of them over the radio, whether or not they share a topic: on the four-drone flight
+# of 18 Dec 2026 10:55 that was 300-450 packets a second sent and 140-240 received per drone, ~2,000-7,000 a second for ~30 s after a
+# start, growing with every drone added (graph.json, net_dev.log of its postflight).
+# A number: the radio domain. Only the bridges join it (radio_bridge, radio_bridge_ros2: drone_bridge_config.yaml.j2 and
+# host_bridge_config.yaml.j2); every machine's programs stay in its own domain, which nothing from another machine joins. Each drone
+# exports its topics to the radio domain once and imports, on demand, what its own programs subscribe to (relloc's keyframes still only
+# on request), so a message crosses the radio once per machine that uses it and is handed to its programs locally (mocap once instead of
+# twice). Must differ from 0, from every drone's number and from relloc_ros_domain. The drones need drones_update.yml (radio_bridge is
+# built there) and every drone and the laptop the same setting (drones_preflight.yml renders both sides): a fleet half on each wiring
+# does not talk. Bench with the real bridges on nxt2, nxt7 and the laptop, faked programs, 24 Dec 2026: 2,208 -> 897 packets a second in all,
+# busiest second of the start (the two drones) 6,000-25,700 -> 1,200-1,600, every stream complete, the mocap as fast as before (99 % within 3 ms); not flown yet.
+radio_domain: 99
 # The branch of perception_pkgs that drones_update.yml and host_computer.yml check out (tasks/install-perception.yml): the VIO is
 # built from it too. relloc-flight is main with relloc/ added (it merges main); main has no relloc/.
 perception_pkgs_version: relloc-flight

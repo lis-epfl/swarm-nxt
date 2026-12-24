@@ -1,4 +1,173 @@
 {% set current_drone_idx = groups['drones'].index(inventory_hostname) %}
+{% set radio = radio_domain | default('', true) | string | trim %}
+{% set relloc_on = (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool)) %}
+{% if radio != '' %}
+{% set drone_nums = groups['drones'] | map('regex_replace', '\\.local', '') | map('regex_search', '[0-9]+$') | map('int') | list %}
+{% if radio | int == 0 or radio | int in drone_nums or radio == (relloc_ros_domain | default('', true) | string | trim) %}
+{{ radio_domain_must_differ_from_0_the_drone_numbers_and_relloc_ros_domain }}
+{% endif %}
+# Radio domain wiring (radio_domain in group_vars/all): this drone's programs stay in its own domain {{ drone_num }}, which nothing from
+# another machine joins; only the bridges meet, in domain {{ radio }}. Run by radio_bridge (radio_bridge_ros2), which reads this file.
+# Exports: this drone's topics from domain {{ drone_num }} to the radio domain, each once; a topic crosses only to the bridges that
+# subscribe to it there. Imports (on_demand: true): the laptop's and the other drones' topics from the radio domain into domain
+# {{ drone_num }}, each only while a program here subscribes to it (relloc's keyframes on request, the one pose / trajectory stream of
+# a pair that is used, ...), so each message crosses the radio once per drone that uses it and is handed to its programs locally.
+name: domain_bridge
+from_domain: {{ drone_num }}
+to_domain: {{ radio }}
+topics:
+  # ---- exports
+  /fmu/out/vehicle_status_v1:
+    type: px4_msgs/msg/VehicleStatus
+    remap: {{ns}}/fmu/out/vehicle_status_v1
+  /fmu/out/battery_status:
+    type: px4_msgs/msg/BatteryStatus
+    remap: {{ns}}/fmu/out/battery_status
+  /fmu/out/vehicle_local_position:
+    type: px4_msgs/msg/VehicleLocalPosition
+    remap: {{ns}}/fmu/out/vehicle_local_position
+  /drone_health:
+    type: std_msgs/msg/String
+    remap: {{ns}}/drone_health
+  {{ns}}/manager/state:
+    type: swarmnxt_msgs/msg/DroneState
+  {{ns}}/latency_checker/heartbeat:
+    type: latency_checker_ros2/msg/Heartbeat
+  {{ns}}/mpc_controller/mpc_trajectory:
+    type: nav_msgs/msg/Path
+  agent_{{ current_drone_idx }}/traj_full:
+    type: multi_agent_planner_msgs/msg/Trajectory
+  agent_{{ current_drone_idx }}/traj:
+    type: nav_msgs/msg/Path
+  agent_{{ current_drone_idx }}/position:
+    type: visualization_msgs/msg/Marker
+  agent_{{ current_drone_idx }}/path:
+    type: nav_msgs/msg/Path
+  agent_{{ current_drone_idx }}/polyhedra:
+    type: decomp_ros_msgs/msg/PolyhedronArray
+  agent_{{ current_drone_idx }}/seeds:
+    type: sensor_msgs/msg/PointCloud2
+  {{ns}}/swarm_tf/links:
+    type: std_msgs/msg/String
+{% if relloc_on %}
+  agent_{{ current_drone_idx }}/traj_vio:
+    type: multi_agent_planner_msgs/msg/Trajectory
+{% if (relloc_ros_domain | default('', true) | string | trim) == '' %}
+{% for t in ['ctl', 'kf4', 'kf1'] %}
+  /relloc/{{ t }}/d{{ drone_num }}:
+    type: std_msgs/msg/UInt8MultiArray
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 128
+{% endfor %}
+{% endif %}
+{% endif %}
+{% for t in ['room', 'vio'] %}
+  /swarm_pose/{{ t }}/d{{ drone_num }}:
+    type: geometry_msgs/msg/TransformStamped
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 5
+{% endfor %}
+  # ---- imports from the laptop (its host_domain_bridge exports them to the radio domain)
+  /optitrack_multiplexer_node/rigid_body/{{ns}}:
+    type: optitrack_multiplexer_ros2_msgs/msg/RigidBodyStamped
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+{% for t in ['takeoff', 'land', 'arm', 'kill'] %}
+  /{{ns}}/{{ t }}:
+    type: swarmnxt_msgs/msg/Trigger
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+{% endfor %}
+  /{{ns}}/goals:
+    type: nav_msgs/msg/Goals
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /{{ns}}/fmu/in/vehicle_command:
+    type: px4_msgs/msg/VehicleCommand
+    remap: /fmu/in/vehicle_command
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /{{ns}}/mpc_controller/enable:
+    type: std_msgs/msg/Bool
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /agent_{{ current_drone_idx }}/start_planning:
+    type: multi_agent_planner_msgs/msg/StartPlanning
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /agent_{{ current_drone_idx }}/stop_planning:
+    type: multi_agent_planner_msgs/msg/StopPlanning
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /agent_{{ current_drone_idx }}/goal:
+    type: geometry_msgs/msg/PointStamped
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  /{{ host_hostname }}/latency_checker/heartbeat:
+    type: latency_checker_ros2/msg/Heartbeat
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+  # ---- imports from the other drones, each only while a program here subscribes (planner, swarm_tf_node, relloc)
+{% for drone in groups['drones'] if drone != inventory_hostname %}
+{% set peer = hostvars[drone] %}
+{% set peer_idx = groups['drones'].index(drone) %}
+{% set peer_num = drone | regex_replace('\\.local', '') | regex_search('[0-9]+$') %}
+{% set peer_relloc = (peer.enable_relloc | default(false) | bool) and ((peer.enable_vio | default(false) | bool) or (peer.vio_nav | default(false) | bool)) %}
+  agent_{{ peer_idx }}/traj_full:
+    type: multi_agent_planner_msgs/msg/Trajectory
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+{% if relloc_on and peer_relloc %}
+  agent_{{ peer_idx }}/traj_vio:
+    type: multi_agent_planner_msgs/msg/Trajectory
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+{% if (relloc_ros_domain | default('', true) | string | trim) == '' %}
+{% for t in ['ctl', 'kf4', 'kf1'] %}
+  /relloc/{{ t }}/d{{ peer_num }}:
+    type: std_msgs/msg/UInt8MultiArray
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 128
+{% endfor %}
+{% endif %}
+{% endif %}
+{% for t in ['room', 'vio'] %}
+  /swarm_pose/{{ t }}/d{{ peer_num }}:
+    type: geometry_msgs/msg/TransformStamped
+    from_domain: {{ radio }}
+    to_domain: {{ drone_num }}
+    on_demand: true
+    qos:
+      reliability: best_effort
+      durability: volatile
+      history: keep_last
+      depth: 5
+{% endfor %}
+{% endfor %}
+{% else %}
 name: domain_bridge
 from_domain: {{ drone_num }}
 to_domain: 0 
@@ -96,3 +265,4 @@ topics:
       depth: 5
 {% endfor %}
 {% endfor %}
+{% endif %}

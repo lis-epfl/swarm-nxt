@@ -1,3 +1,60 @@
+{% set radio = radio_domain | default('', true) | string | trim %}
+{% if radio != '' %}
+# Radio domain wiring (radio_domain in group_vars/all): the laptop's programs stay in domain 0; only the bridges meet, in domain
+# {{ radio }}. Run by radio_bridge (radio_bridge_ros2). Exports: the laptop's topics for the drones, each once (the drone's own bridge
+# imports what its programs use). Imports (on_demand: true): the drones' topics, each only while a program on the laptop subscribes
+# to it (the GUI, RViz, ros2 topic echo), as when the drones published straight into domain 0.
+name: host_domain_bridge
+from_domain: 0
+to_domain: {{ radio }}
+# No /tf: each drone makes its own (swarm_tf_node, vision_pose_ros2: drone_launch.py.j2)
+topics:
+  /{{ host_hostname }}/latency_checker/heartbeat:
+    type: latency_checker_ros2/msg/Heartbeat
+{% for drone in groups['drones'] %}
+{% set num = drone | regex_replace('\\.local', '') | regex_search('[0-9]+$') %}
+{% set drone_idx = loop.index0 %}
+  # ---- nxt{{ num }}: exports
+  /optitrack_multiplexer_node/rigid_body/nxt{{ num }}:
+    type: optitrack_multiplexer_ros2_msgs/msg/RigidBodyStamped
+{% for t in ['takeoff', 'land', 'arm', 'kill'] %}
+  /nxt{{ num }}/{{ t }}:
+    type: swarmnxt_msgs/msg/Trigger
+{% endfor %}
+  /nxt{{ num }}/goals:
+    type: nav_msgs/msg/Goals
+  /nxt{{ num }}/fmu/in/vehicle_command:
+    type: px4_msgs/msg/VehicleCommand
+  /nxt{{ num }}/mpc_controller/enable:
+    type: std_msgs/msg/Bool
+  /agent_{{ drone_idx }}/start_planning:
+    type: multi_agent_planner_msgs/msg/StartPlanning
+  /agent_{{ drone_idx }}/stop_planning:
+    type: multi_agent_planner_msgs/msg/StopPlanning
+  /agent_{{ drone_idx }}/goal:
+    type: geometry_msgs/msg/PointStamped
+  # ---- nxt{{ num }}: imports, on demand
+{% for t, ty in [('fmu/out/vehicle_status_v1', 'px4_msgs/msg/VehicleStatus'), ('fmu/out/battery_status', 'px4_msgs/msg/BatteryStatus'),
+                 ('fmu/out/vehicle_local_position', 'px4_msgs/msg/VehicleLocalPosition'), ('drone_health', 'std_msgs/msg/String'),
+                 ('manager/state', 'swarmnxt_msgs/msg/DroneState'), ('latency_checker/heartbeat', 'latency_checker_ros2/msg/Heartbeat'),
+                 ('mpc_controller/mpc_trajectory', 'nav_msgs/msg/Path'), ('swarm_tf/links', 'std_msgs/msg/String')] %}
+  /nxt{{ num }}/{{ t }}:
+    type: {{ ty }}
+    from_domain: {{ radio }}
+    to_domain: 0
+    on_demand: true
+{% endfor %}
+{% for t, ty in [('traj_full', 'multi_agent_planner_msgs/msg/Trajectory'), ('traj', 'nav_msgs/msg/Path'),
+                 ('position', 'visualization_msgs/msg/Marker'), ('path', 'nav_msgs/msg/Path'),
+                 ('polyhedra', 'decomp_ros_msgs/msg/PolyhedronArray'), ('seeds', 'sensor_msgs/msg/PointCloud2')] %}
+  /agent_{{ drone_idx }}/{{ t }}:
+    type: {{ ty }}
+    from_domain: {{ radio }}
+    to_domain: 0
+    on_demand: true
+{% endfor %}
+{% endfor %}
+{% else %}
 name: host_domain_bridge
 
 from_domain: 0
@@ -44,3 +101,4 @@ topics:
     type: latency_checker_ros2/msg/Heartbeat
     to_domain: {{ num }}
 {% endfor %}
+{% endif %}
