@@ -31,6 +31,9 @@
 # flight. A drone that does not get there is reported with the reason and, unless it is
 # armed, stopped again.
 #
+# Last, on every drone, it checks as preflight does that every program is woken for its messages
+# (tasks/mailbox-after-start.yml).
+#
 # EVERY START OF THE STACK BEGINS A NEW RECORDING and points logs/latest at it. Collect
 # the previous flight first (drones_postflight.yml, drones_selfcalib.yml): run after this
 # playbook they read the new recording, not that flight. A drone whose stack was still
@@ -182,3 +185,9 @@
     - name: Wait for relloc
       when: (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool))
       ansible.builtin.include_tasks: "tasks/relloc-after-start.yml"
+
+    # ---- 6. every program woken for its messages -------------------------------------
+    # The same check as in drones_preflight.yml. A restart does not repair a damaged mailbox file:
+    # it only hits another program.
+    - name: Check the programs' mailboxes
+      ansible.builtin.include_tasks: "tasks/mailbox-after-start.yml"

@@ -347,3 +347,10 @@
     - name: Check relloc after the start
       when: (enable_relloc | default(false) | bool) and ((enable_vio | default(false) | bool) or (vio_nav | default(false) | bool))
       ansible.builtin.include_tasks: "tasks/relloc-after-start.yml"
+
+    # --- EVERY PROGRAM WOKEN FOR ITS MESSAGES ---
+    # A damaged mailbox file in /dev/shm makes one program read its messages only every 333 ms, without any
+    # error; the drone would take off. Last, when all programs have been started. Same handling as above.
+    # The tasks are in tasks/mailbox-after-start.yml, which drones_relaunch.yml uses too.
+    - name: Check the programs' mailboxes after the start
+      ansible.builtin.include_tasks: "tasks/mailbox-after-start.yml"

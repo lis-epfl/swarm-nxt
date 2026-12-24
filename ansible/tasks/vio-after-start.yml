@@ -54,6 +54,14 @@
       delay: 5
       until: vio_handed.rc == 0
   rescue:
+    # A damaged mailbox file on vision_pose_node looks like a VIO fault ("vio timeout: no pose for 0.33 s", or
+    # no mocap): the check of tasks/mailbox-after-start.yml, made here too so that the report names it.
+    - name: See whether a program is not woken for its messages
+      ansible.builtin.script: scripts/mailbox_check.py
+      register: vio_mailbox
+      changed_when: false
+      failed_when: false
+
     # The launch log has what was started, every change of the pose source and, while PX4
     # is not fed the VIO, why ("VIO not used: <reason>", one line whenever the reason
     # changes). The node's status topic adds what the reason rests on (whether it has poses,
@@ -110,7 +118,9 @@
           did not succeed within its time.
           {{ 'The stack of this drone was stopped again.' if (vio_drone_disarmed | bool) else
              'THE STACK OF THIS DRONE WAS LEFT RUNNING: the drone is armed or its arming state could not be read, so it may be flying. Land it, then run the playbook again with the drone standing still.' }}
-          {{ 'Its estimator runs and is fed. The drone has to stand untouched from the start of the stack until this playbook has finished.'
+          {{ 'THE CAUSE IS PROBABLY A DAMAGED MAILBOX: a program is not woken for its messages (' ~ (vio_mailbox.stdout_lines | map('trim') | join(' | ')) ~ '). Reboot the drone, then run drones_preflight.yml again; starting its programs again is not enough (tasks/mailbox-after-start.yml).'
+             if (vio_mailbox.rc | default(0)) == 1 else
+             'Its estimator runs and is fed. The drone has to stand untouched from the start of the stack until this playbook has finished.'
              if (vio_alive.rc | default(1)) == 0 else '' }}
           What the launch log and vision_pose_node say:
           {{ vio_why.stdout | default('', true) | trim | default('(nothing: no estimator, no "[vio]" line and no "pose source" line)', true) }}

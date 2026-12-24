@@ -1,0 +1,65 @@
+# Is every program woken for its messages? Included by drones_preflight.yml and by drones_relaunch.yml
+# as the last check after the start of the stack, whatever the flags.
+#
+# The programs on a drone hand each other their messages through mailbox files in /dev/shm. With a
+# damaged file the program that got it runs on without an error but reads its messages only every
+# 333 ms, and loses most of them: seen on nxt3 on 24 Dec 2026, on a different program at each start,
+# among them the command converter, whose messages are the flight controller's commands to PX4. Only
+# vision_pose_node being hit shows in tasks/vio-after-start.yml. What is read, and how it is judged:
+# scripts/mailbox_check.py. It starts no ROS program, so it does not hold up the VIO.
+#
+# The damage stays in the file, so a drone fails only if three looks in a row find it; a program that was
+# busy for a moment passes. A drone that fails is handled as in tasks/vio-after-start.yml: stopped again
+# if it is known to be disarmed, left running and reported otherwise. Restarting its programs does not help
+# (the next program gets the file); a reboot empties /dev/shm.
+- name: Check that every program is woken for its messages
+  block:
+    - name: Look into the programs' mailboxes
+      ansible.builtin.script: scripts/mailbox_check.py -w 60
+      register: mailbox
+      changed_when: false
+      retries: 3
+      delay: 1
+      until: mailbox.rc | default(1) == 0
+
+    - name: Say how many programs were checked
+      ansible.builtin.debug:
+        msg: "{{ mailbox.stdout | trim }}"
+  rescue:
+    - name: Read from vision_pose_node whether the drone is armed
+      ansible.builtin.shell: |
+        ws={{ drone_ros_path }}/install
+        [ -f $ws/setup.bash ] || exit 0
+        source /opt/ros/humble/setup.bash
+        source $ws/setup.bash
+        export ROS_DOMAIN_ID={{ drone_num }}
+        timeout -k 2 10 ros2 topic echo --no-daemon --once /{{ ns }}/vio/status swarmnxt_msgs/msg/VisionPoseStatus 2>/dev/null | grep -E '^armed:'
+      args:
+        executable: /bin/bash
+      register: mailbox_armed
+      changed_when: false
+      failed_when: false
+
+    # no status within its 10 s, or "armed: true", leaves the stack running
+    - name: Note whether the drone is known to be disarmed
+      ansible.builtin.set_fact:
+        mailbox_drone_disarmed: '{{ (mailbox_armed.stdout | default("")) is search("armed: false") }}'
+
+    - name: Stop the stack of this drone
+      when: mailbox_drone_disarmed | bool
+      ansible.builtin.systemd:
+        name: ros_packages
+        state: stopped
+        scope: user
+
+    - name: Report the drone as not started
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}:
+          {{ 'DO NOT FLY THIS DRONE: a program on it is not woken for its messages and gets them late. Reboot the drone, then run drones_preflight.yml again; starting its programs again is not enough. If it comes back after a reboot, the program named below is stuck or overloaded.'
+             if (mailbox.rc | default(2)) == 1 else
+             'the check could not be made, so nobody knows whether the programs on this drone get their messages in time.' }}
+          {{ 'The stack of this drone was stopped again.' if (mailbox_drone_disarmed | bool) else
+             'THE STACK OF THIS DRONE WAS LEFT RUNNING: the drone is armed or its arming state could not be read, so it may be flying. Land it first.' }}
+          What scripts/mailbox_check.py says:
+          {{ (mailbox.stdout_lines | default([], true) | map('trim') | join(' | ')) or (mailbox.stderr | default('', true) | trim) or (mailbox.msg | default('(nothing)', true)) }}
